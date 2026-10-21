@@ -1715,14 +1715,6 @@ function pesc(s){return String(s).replace(/[&<>]/g,m=>({"&":"&amp;","<":"&lt;","
 async function downloadPDF(){
   const days=daysInRange();
   if(!days.length){alert("No data in the selected range.");return;}
-  /* Open the print window NOW, synchronously, while we still have the click's
-     user activation - if we wait until after the awaited fetches below the
-     browser treats window.open as a blocked pop-up and nothing happens. */
-  const w=window.open("","_blank");
-  if(!w){alert("Could not open the report window. Please allow pop-ups for this site, then try again.");return;}
-  w.document.write("<!doctype html><meta charset='utf-8'><title>Preparing report…</title>"+
-    "<body style='font-family:Arial,Helvetica,sans-serif;color:#334;padding:48px;font-size:15px'>"+
-    "Generating report… this can take a moment for a wide date range.</body>");
   const btn=$("dl-pdf"),label=btn.textContent;btn.textContent="Preparing…";btn.disabled=true;
   let header=null; const byDay={}; const rows=[];
   for(const d of days){
@@ -1735,7 +1727,7 @@ async function downloadPDF(){
     }catch(e){}
   }
   btn.textContent=label;btn.disabled=false;
-  if(!rows.length){try{w.close();}catch(e){}alert("No process data in the selected range.");return;}
+  if(!rows.length){alert("No process data in the selected range.");return;}
   const nc=(LIVE&&LIVE.ch)?LIVE.ch.length:Math.floor(((header?header.length:1)-1)/2);
   const tag=i=>pesc((LIVE&&LIVE.ch[i])?LIVE.ch[i].tag:((header&&header[1+2*i])||("CH"+(i+1))));
   const unit=i=>pesc((LIVE&&LIVE.ch[i])?LIVE.ch[i].unit:"");
@@ -1886,11 +1878,23 @@ async function downloadPDF(){
     `<div class="pfoot">JETPACE PR-40 Recorder &middot; Data Report &middot; ${rid} &middot; ${from} to ${to} `+
     `&middot; Generated ${pesc(gen)}</div>`+
     `</body></html>`;
-  /* fill the window we opened up-front, then print */
-  w.document.open();w.document.write(html);w.document.close();
-  const doPrint=()=>{try{w.focus();w.print();}catch(e){}};
-  if(w.document.readyState==="complete")setTimeout(doPrint,400);
-  else w.onload=()=>setTimeout(doPrint,400);
+  /* Render + print through a hidden iframe instead of a pop-up window: no
+     pop-up to be blocked, so it works even when the browser blocks pop-ups
+     and in embedded webviews. The browser's print dialog then offers
+     "Save as PDF". */
+  let ifr=document.getElementById("pdf-print-frame");
+  if(ifr)ifr.remove();
+  ifr=document.createElement("iframe");
+  ifr.id="pdf-print-frame";
+  ifr.setAttribute("aria-hidden","true");
+  ifr.style.cssText="position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0";
+  document.body.appendChild(ifr);
+  const idoc=ifr.contentWindow.document;
+  idoc.open();idoc.write(html);idoc.close();
+  const doPrint=()=>{try{ifr.contentWindow.focus();ifr.contentWindow.print();}
+    catch(e){alert("Could not open the print dialog - check the browser's print/pop-up settings.");}};
+  if(idoc.readyState==="complete")setTimeout(doPrint,500);
+  else ifr.onload=()=>setTimeout(doPrint,500);
 }
 $("dl-show").onclick=renderData;
 $("dl-proc").onclick=downloadRangeCSV;
