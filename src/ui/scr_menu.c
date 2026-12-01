@@ -7,6 +7,10 @@
 #include "data_model.h"
 #include "config.h"
 #include "comm.h"
+#include "cal_logic.h"
+#ifdef RECORDER_SIM
+#include "card_sim.h"
+#endif
 #include "export.h"
 #include "events.h"
 #include "modbus_tcp.h"
@@ -145,11 +149,6 @@ static lv_obj_t *lbl_usb, *lbl_result;
 static lv_obj_t *dd_scard;
 /* card configuration form */
 static lv_obj_t *dd_cfg_card, *dd_cfgtype[8], *lbl_cfgval[8], *lbl_cfgres;
-/* calibration capture buttons (disabled until a session starts) */
-static lv_obj_t *btn_cap_lo, *btn_cap_hi;
-static lv_obj_t *dd_caltype, *ta_clo, *ta_chi, *lbl_calstat, *lbl_calcount;
-static int cal_active;   /* a calibration session is running */
-static int cal_slave;    /* slave of the card being calibrated */
 static lv_obj_t *dd_rfc, *ta_raddr, *dd_rcnt, *lbl_rres;
 static lv_obj_t *ta_waddr, *ta_wval, *sw_arm, *lbl_wres;
 
@@ -2054,8 +2053,42 @@ static void reg_write_cb(lv_event_t *e)
     lv_obj_remove_state(sw_arm, LV_STATE_CHECKED);   /* one write per arm */
 }
 
-/* ---- guided calibration (card regs 160..163, one channel per card;
- * the card shares the result to all channels of the same family) ---- */
+/* ---- guided input calibration -------------------------------------------
+ * Pick a card and a channel; the page shows what that channel is set to on
+ * the card, its live reading, and whether the card holds a user calibration.
+ *   2-point calibration : apply a LOW then a HIGH reference
+ *   1-point trim        : apply one reference, only the offset is corrected
+ * The card calibrates the channel as the type it is CONFIGURED for and
+ * applies the result to every channel of that card with the same type.
+ * All rules / the sequence live in cal_logic.c (host-tested); this is the
+ * screen on top of it. */
+
+static lv_obj_t *dd_calcard, *dd_calch;
+static lv_obj_t *btn_cal2, *btn_cal1, *btn_calstop;
+static lv_obj_t *bdg_lo, *bdg_hi, *lbl_plo, *lbl_phi, *ta_clo, *ta_chi,
+                *lbl_ulo, *lbl_uhi, *btn_cap_lo, *btn_cap_hi;
+static lv_obj_t *lbl_calhint, *lbl_calttl, *lbl_calchip, *lbl_calval,
+                *lbl_calsig, *lbl_calerr, *lbl_calstat;
+
+static cal_sess_t cal;        /* the session (rules in cal_logic.c)          */
+static int cal_page;          /* the calibration page is on screen           */
+static int cal_card, cal_slave;
+static int cal_arm_key;       /* soft warning waiting for a second press     */
+static int cal_arm_ack, cal_arm_age;
+static int cal_verify;        /* ticks until the as-left reading is taken    */
+static int cal_miss, cal_wait;/* back-off while the card is silent           */
+
+static int cal_io_rd(void *ctx, int fc, int addr, int n, uint16_t *out)
+{
+    LV_UNUSED(ctx);
+    return mb_service_read(cal_slave, fc, addr, n, out);
+}
+static int cal_io_wr(void *ctx, int addr, uint16_t val)
+{
+    LV_UNUSED(ctx);
+    return mb_service_write(cal_slave, addr, val);
+}
+static const cal_io_t cal_io = { cal_io_rd, cal_io_wr, NULL };
 
 static void cal_status(const char *txt, int good)
 {
@@ -2064,138 +2097,467 @@ static void cal_status(const char *txt, int good)
         good > 0 ? COL_ACCENT : good < 0 ? COL_ALARM_TXT : COL_TEXT, 0);
 }
 
-static void cal_buttons_enable(int en)
+/* reading resolution: 0.01 for temperature / resistance, 0.001 otherwise */
+static void cal_fmt(char *b, int n, float v)
 {
-    if (en) {
-        lv_obj_remove_state(btn_cap_lo, LV_STATE_DISABLED);
-        lv_obj_remove_state(btn_cap_hi, LV_STATE_DISABLED);
+    const cal_type_t *t = cal_type(cal.type);
+    int dec = (t && (!strcmp(t->read_log, "degC") ||
+                     !strcmp(t->read_log, "ohm"))) ? 2 : 3;
+    snprintf(b, (size_t)n, "%.*f", dec, (double)v);
+}
+
+static void cal_set_en(lv_obj_t *o, int en)
+{
+    if (en) lv_obj_remove_state(o, LV_STATE_DISABLED);
+    else    lv_obj_add_state(o, LV_STATE_DISABLED);
+}
+
+static void cal_set_hidden(lv_obj_t *o, int hide)
+{
+    if (hide) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* step badge: 0 = waiting, 1 = do this now, 2 = done */
+static void cal_badge(lv_obj_t *b, const char *num, int state)
+{
+    lv_obj_t *l = lv_obj_get_child(b, 0);
+    lv_obj_set_style_bg_color(b, state == 2 ? COL_ACCENT : COL_PANEL, 0);
+    lv_obj_set_style_border_color(b, state ? COL_ACCENT : COL_BORDER, 0);
+    lv_label_set_text(l, state == 2 ? LV_SYMBOL_OK : num);
+    lv_obj_set_style_text_color(l, state == 2 ? COL_BG
+                                 : state == 1 ? COL_ACCENT : COL_MUTED, 0);
+}
+
+static void cal_mode_btn(lv_obj_t *b, int active)
+{
+    lv_obj_set_style_bg_color(b, active ? COL_ACCENT : COL_PANEL, 0);
+    lv_obj_set_style_border_width(b, active ? 0 : 1, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(b, 0),
+                                active ? COL_BG : COL_TEXT, 0);
+}
+
+/* enable / label everything for the current state */
+static void cal_ui_update(void)
+{
+    int run  = cal.mode != CAL_IDLE;
+    int can  = cal.type > 0;
+    int trim = cal.mode == CAL_TRIM;
+
+    cal_set_en(dd_calcard, !run);
+    cal_set_en(dd_calch,   !run);
+    /* while a session runs the other method is locked out; the running one
+     * stays lit (its click does nothing) */
+    cal_set_en(btn_cal2, can && cal.mode != CAL_TRIM);
+    cal_set_en(btn_cal1, can && cal.mode != CAL_TWO);
+    cal_mode_btn(btn_cal2, cal.mode == CAL_TWO);
+    cal_mode_btn(btn_cal1, cal.mode == CAL_TRIM);
+    cal_set_en(btn_calstop, run);
+
+    cal_set_en(ta_clo, can);
+    cal_set_en(ta_chi, can);
+    cal_set_en(btn_cap_lo, run);
+    cal_set_en(btn_cap_hi, run);
+
+    lv_label_set_text(lbl_plo, trim ? "REF" : "LOW");
+    lv_label_set_text(lv_obj_get_child(btn_cap_lo, 0),
+        trim ? LV_SYMBOL_OK "  Apply trim"
+             : (run && cal.lo_done) ? LV_SYMBOL_REFRESH "  Capture again"
+                                    : LV_SYMBOL_DOWNLOAD "  Capture LOW");
+    lv_label_set_text(lv_obj_get_child(btn_cap_hi, 0),
+        (run && cal.hi_done) ? LV_SYMBOL_REFRESH "  Capture again"
+                             : LV_SYMBOL_DOWNLOAD "  Capture HIGH");
+
+    cal_set_hidden(bdg_hi, trim);
+    cal_set_hidden(lbl_phi, trim);
+    cal_set_hidden(ta_chi, trim);
+    cal_set_hidden(lbl_uhi, trim);
+    cal_set_hidden(btn_cap_hi, trim);
+
+    cal_badge(bdg_lo, "1", cal.lo_done ? 2 : run ? 1 : 0);
+    cal_badge(bdg_hi, "2", cal.hi_done ? 2 : (run && cal.lo_done) ? 1 : 0);
+}
+
+/* title, calibrated chip, units and connection hint of the picked channel */
+static void cal_show_type(void)
+{
+    const cal_type_t *t = cal_type(cal.type);
+    char b[96];
+
+    if (cal.type < 0)
+        snprintf(b, sizeof(b), "CARD %d  |  CH%d  |  no reply",
+                 cal_card + 1, cal.ch + 1);
+    else
+        snprintf(b, sizeof(b), "CARD %d  |  CH%d  |  %s", cal_card + 1,
+                 cal.ch + 1, cal.type ? mb_type_name((unsigned)cal.type)
+                                      : "switched off");
+    lv_label_set_text(lbl_calttl, b);
+
+    if (!t || cal.cal_valid < 0) {
+        lv_label_set_text(lbl_calchip, "");
+    } else if (cal.cal_valid) {
+        lv_label_set_text(lbl_calchip, LV_SYMBOL_OK " CALIBRATED");
+        lv_obj_set_style_text_color(lbl_calchip, COL_ACCENT, 0);
     } else {
-        lv_obj_add_state(btn_cap_lo, LV_STATE_DISABLED);
-        lv_obj_add_state(btn_cap_hi, LV_STATE_DISABLED);
+        lv_label_set_text(lbl_calchip, "NOT CALIBRATED");
+        lv_obj_set_style_text_color(lbl_calchip, COL_MUTED, 0);
     }
+
+    lv_label_set_text(lbl_ulo, t ? t->ref_unit : "");
+    lv_label_set_text(lbl_uhi, t ? t->ref_unit : "");
+    if (t) {
+        snprintf(b, sizeof(b), "Connect to CH%d of card %d: %s.",
+                 cal.ch + 1, cal_card + 1, t->source);
+        lv_label_set_text(lbl_calhint, b);
+    } else {
+        lv_label_set_text(lbl_calhint, "");
+    }
+}
+
+static void cal_show_live(void)
+{
+    const cal_type_t *t = cal_type(cal.type);
+    char v[24], b[96];
+    int  bad = 0;
+
+    if (!t) {
+        lv_label_set_text(lbl_calval, "----");
+        lv_label_set_text(lbl_calsig, "");
+        lv_label_set_text(lbl_calerr, "");
+        lv_obj_set_style_text_color(lbl_calval, COL_MUTED, 0);
+        return;
+    }
+
+    if (!cal.reading_ok)                    { snprintf(b, sizeof(b), "----");  bad = 1; }
+    else if (cal.status & CARD_ST_OPEN)     { snprintf(b, sizeof(b), "OPEN");  bad = 1; }
+    else if (cal.status & CARD_ST_OVER)     { snprintf(b, sizeof(b), "OVER");  bad = 1; }
+    else if (cal.status & CARD_ST_UNDER)    { snprintf(b, sizeof(b), "UNDER"); bad = 1; }
+    else {
+        cal_fmt(v, sizeof(v), cal.reading);
+        snprintf(b, sizeof(b), "%s %s", v, t->read_unit);
+    }
+    lv_label_set_text(lbl_calval, b);
+    lv_obj_set_style_text_color(lbl_calval, bad ? COL_ALARM_TXT : COL_TEXT, 0);
+
+    /* signal line */
+    if (cal.mode == CAL_IDLE) {
+        lv_label_set_text(lbl_calsig, bad ? "No valid signal on this input"
+                                          : "Live reading from the card");
+        lv_obj_set_style_text_color(lbl_calsig, COL_MUTED, 0);
+    } else if (bad) {
+        lv_label_set_text(lbl_calsig, "No valid signal - connect the reference");
+        lv_obj_set_style_text_color(lbl_calsig, COL_ALARM_TXT, 0);
+    } else if (!cal.raw_live) {
+        lv_label_set_text(lbl_calsig, "Reading live");
+        lv_obj_set_style_text_color(lbl_calsig, COL_MUTED, 0);
+    } else if (cal_stab_ok(&cal.stab)) {
+        snprintf(b, sizeof(b), LV_SYMBOL_OK "  Stable      ADC %ld", (long)cal.raw);
+        lv_label_set_text(lbl_calsig, b);
+        lv_obj_set_style_text_color(lbl_calsig, COL_ACCENT, 0);
+    } else {
+        snprintf(b, sizeof(b), LV_SYMBOL_REFRESH "  Settling...      ADC %ld",
+                 (long)cal.raw);
+        lv_label_set_text(lbl_calsig, b);
+        lv_obj_set_style_text_color(lbl_calsig, COL_TEXT, 0);
+    }
+
+    /* how far the reading is from the reference of the step in hand */
+    b[0] = 0;
+    if (cal.mode != CAL_IDLE && !bad) {
+        if (cal_same_unit(cal.type)) {
+            int   hi = (cal.mode == CAL_TWO && cal.lo_done);
+            float ref;
+            if (cal_ref_parse(lv_textarea_get_text(hi ? ta_chi : ta_clo),
+                              &ref, NULL) == 0) {
+                cal_fmt(v, sizeof(v), cal.reading - ref);
+                snprintf(b, sizeof(b), "Reading minus %s reference:  %s%s %s",
+                         cal.mode == CAL_TRIM ? "the" : hi ? "HIGH" : "LOW",
+                         cal.reading - ref >= 0 ? "+" : "", v, t->read_unit);
+            }
+        } else {
+            snprintf(b, sizeof(b), "Reference in %s - reading in %s",
+                     t->ref_unit, t->read_unit);
+        }
+    }
+    lv_label_set_text(lbl_calerr, b);
+}
+
+/* a card or channel was picked: read what it is from the card */
+static void cal_pick(void)
+{
+    cal_card  = (int)lv_dropdown_get_selected(dd_calcard);
+    cal_slave = g_cfg.slave_base + cal_card;
+    cal_res_t r = cal_sess_select(&cal, &cal_io,
+                                  (int)lv_dropdown_get_selected(dd_calch));
+    cal_arm_key = 0;
+    cal_verify  = 0;
+    cal_miss    = 0;
+    cal_wait    = 0;
+
+    const cal_type_t *t = cal_type(cal.type);
+    if (t) {
+        char b[16];
+        snprintf(b, sizeof(b), "%g", (double)t->def_lo);
+        lv_textarea_set_text(ta_clo, b);
+        snprintf(b, sizeof(b), "%g", (double)t->def_hi);
+        lv_textarea_set_text(ta_chi, b);
+    }
+    cal_show_type();
+
+    char m[260];
+    if (r == CAL_R_OK) {
+        snprintf(m, sizeof(m),
+                 "Choose a method.\n"
+                 "2-point: apply a LOW and a HIGH reference.\n"
+                 "1-point trim: apply one known reference; only the offset"
+                 " is corrected.\n"
+                 "The result applies to every %s channel of card %d.",
+                 mb_type_name((unsigned)cal.type), cal_card + 1);
+        cal_status(m, 0);
+    } else if (r == CAL_E_OFF) {
+        snprintf(m, sizeof(m), "CH%d is switched off. Set its input type in"
+                 " Card inputs first, then calibrate.", cal.ch + 1);
+        cal_status(m, -1);
+#ifndef RECORDER_SIM
+    } else if (g_cfg.source != SRC_MODBUS) {
+        cal_status("Demo mode: no input cards are connected. Calibration"
+                   " needs the Card link (Factory settings > Data source).", -1);
+#endif
+    } else {
+        snprintf(m, sizeof(m), "Card %d is not responding. Check the Card"
+                 " link; the page keeps trying.", cal_card + 1);
+        cal_status(m, -1);
+    }
+    cal_ui_update();
+    cal_show_live();
+}
+
+static void cal_pick_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (cal.mode == CAL_IDLE) cal_pick();
 }
 
 static void cal_start_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
-    int card  = (int)lv_dropdown_get_selected(dd_scard);
-    int slave = g_cfg.slave_base + card;
-    int type  = (int)lv_dropdown_get_selected(dd_caltype) + 1; /* skip 0 */
+    int mode = (int)(intptr_t)lv_event_get_user_data(e);
+    if (cal.mode != CAL_IDLE) return;        /* the lit button: nothing to do */
 
-    /* CH1 is the calibration channel; result is shared automatically */
-    if (mb_service_write(slave, REG_CAL_SELECT,
-                         (uint16_t)(1000 + type)) == 0) {
-        cal_active = 1;
-        cal_slave  = slave;
-        cal_buttons_enable(1);
-        event_log("CAL", "Calibration started; card %d; type %s",
-                  (int)lv_dropdown_get_selected(dd_scard) + 1,
-                  mb_type_name((unsigned)type));
-        cal_status("Step 1: connect the LOW reference to CH1,"
-                   " wait until the count is stable,"
-                   " then press Capture LOW", 0);
+    cal_res_t r = cal_sess_start(&cal, &cal_io, mode);
+    cal_arm_key = 0;
+    cal_verify  = 0;
+    cal_show_type();                         /* the type is re-read on start */
+
+    char m[220];
+    if (r == CAL_R_OK) {
+        event_log("CAL", "Calibration started; card %d CH%d %s; %s",
+                  cal_card + 1, cal.ch + 1, mb_type_name((unsigned)cal.type),
+                  mode == CAL_TWO ? "2-point" : "1-point trim");
+        if (mode == CAL_TWO)
+            snprintf(m, sizeof(m), "Step 1: apply the LOW reference to CH%d."
+                     " When the reading shows Stable, press Capture LOW.",
+                     cal.ch + 1);
+        else
+            snprintf(m, sizeof(m), "Apply one known reference to CH%d and"
+                     " enter its value. When the reading shows Stable, press"
+                     " Apply trim.", cal.ch + 1);
+        cal_status(m, 0);
+    } else if (r == CAL_E_OFF) {
+        cal_status("This channel is switched off on the card - nothing to"
+                   " calibrate.", -1);
     } else {
-        cal_status("Card not responding - calibration not started", -1);
+        cal_status("The card did not answer - calibration not started.", -1);
     }
+    cal_ui_update();
 }
 
-static void cal_low_cb(lv_event_t *e)
+static void cal_stop_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    if (!cal_active) { cal_status("Press Start calibration first", -1); return; }
-    int card  = (int)lv_dropdown_get_selected(dd_scard);
-    int slave = g_cfg.slave_base + card;
-    float ref = (float)atof(lv_textarea_get_text(ta_clo));
-
-    if (mb_service_write(slave, REG_CAL_LO,
-                         (uint16_t)(int16_t)(ref * 100.0f)) == 0) {
-        cal_status("LOW captured. Step 2: connect the HIGH reference,"
-                   " wait until stable, then press Capture HIGH", 1);
-        event_log("CAL", "LOW point captured; ref %g", (double)ref);
-    } else {
-        cal_status("LOW capture failed", -1);
-    }
+    if (cal.mode == CAL_IDLE) return;
+    cal_sess_stop(&cal, &cal_io);
+    cal_arm_key = 0;
+    event_log("CAL", "Calibration cancelled; card %d CH%d; card unchanged",
+              cal_card + 1, cal.ch + 1);
+    cal_status("Cancelled. The card keeps the calibration it had before.", 0);
+    cal_ui_update();
+    cal_show_live();
 }
 
-static void cal_high_cb(lv_event_t *e)
+static void cal_capture_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
-    if (!cal_active) { cal_status("Press Start calibration first", -1); return; }
-    int card  = (int)lv_dropdown_get_selected(dd_scard);
-    int slave = g_cfg.slave_base + card;
-    float ref = (float)atof(lv_textarea_get_text(ta_chi));
+    int hi = (int)(intptr_t)lv_event_get_user_data(e);
+    if (cal.mode == CAL_IDLE) return;
+    if (cal.mode == CAL_TRIM) hi = 0;
 
-    if (mb_service_write(slave, REG_CAL_HI,
-                         (uint16_t)(int16_t)(ref * 100.0f)) != 0) {
-        cal_status("HIGH capture failed", -1);
+    const cal_type_t *t = cal_type(cal.type);
+    int key = hi ? 2 : 1;
+    int ack = (cal_arm_key == key) ? cal_arm_ack : 0;
+    int was_trim = (cal.mode == CAL_TRIM);
+
+    cal_res_t r = cal_sess_capture(&cal, &cal_io, hi,
+                    lv_textarea_get_text(hi ? ta_chi : ta_clo), ack);
+
+    char m[260], a[24], c[24];
+    const char *pt = was_trim ? "trim" : hi ? "HIGH" : "LOW";
+
+    if (r == CAL_W_UNSTABLE || r == CAL_W_REVERSED) {
+        if (cal_arm_key != key) cal_arm_ack = 0;
+        cal_arm_key = key;
+        cal_arm_age = 0;
+        cal_arm_ack |= (r == CAL_W_UNSTABLE) ? CAL_ACK_UNSTABLE
+                                             : CAL_ACK_REVERSED;
+        cal_status(r == CAL_W_UNSTABLE
+            ? "The input is still changing. Wait until it shows Stable - or"
+              " press the button again to capture anyway."
+            : "The input went DOWN between LOW and HIGH - the references may"
+              " be swapped. Check them, or press again to accept.", -1);
         return;
     }
-    /* card commits when both points exist - check the valid flag */
-    uint16_t valid = 0;
-    mb_service_read(slave, 3, REG_CAL_VALID, 1, &valid);
-    if (valid) {
-        mb_service_write(slave, REG_CAL_SELECT, 0);   /* end session */
-        cal_active = 0;
-        cal_buttons_enable(0);
-        cal_status("Calibration COMPLETE and stored on the card"
-                   " (shared to all channels of this input family)", 1);
-        event_log("CAL", "HIGH point captured; ref %g; calibration COMPLETE",
-                  (double)ref);
-    } else {
-        cal_status("HIGH captured. If LOW is also done the card"
-                   " commits automatically - check valid flag", 0);
+    cal_arm_key = 0;
+
+    switch (r) {
+    case CAL_R_POINT:
+    case CAL_R_DONE:
+    case CAL_E_NOTSTORED:
+        /* the point reached the card: record it with the as-found reading */
+        snprintf(a, sizeof(a), "%.2f", (double)(hi ? cal.ref_hi : cal.ref_lo));
+        cal_fmt(c, sizeof(c), hi ? cal.read_hi : cal.read_lo);
+        event_log("CAL", "Card %d CH%d %s; %s point; ref %s %s; as-found %s %s",
+                  cal_card + 1, cal.ch + 1, mb_type_name((unsigned)cal.type),
+                  pt, a, t ? t->ref_log : "", c, t ? t->read_log : "");
+        break;
+    default:
+        break;
     }
+
+    switch (r) {
+    case CAL_R_POINT:
+        if (hi)
+            cal_status("HIGH captured. Now apply the LOW reference and press"
+                       " Capture LOW when the reading shows Stable.", 1);
+        else
+            cal_status("LOW captured. Step 2: apply the HIGH reference and"
+                       " press Capture HIGH when the reading shows Stable.", 1);
+        break;
+    case CAL_R_DONE:
+        event_log("CAL", "Calibration stored; card %d CH%d %s; %s; applies to"
+                  " all %s channels of the card", cal_card + 1, cal.ch + 1,
+                  mb_type_name((unsigned)cal.type),
+                  was_trim ? "1-point trim" : "2-point",
+                  mb_type_name((unsigned)cal.type));
+        cal_status("Stored on the card. Keep the reference connected -"
+                   " checking the corrected reading...", 1);
+        cal_verify = 6;                       /* about 3 s */
+        cal_show_type();
+        break;
+    case CAL_E_NOTSTORED:
+        event_log("CAL", "Calibration NOT confirmed by card %d CH%d",
+                  cal_card + 1, cal.ch + 1);
+        cal_status("The card did not confirm the calibration. Check the card"
+                   " and repeat the calibration.", -1);
+        cal_show_type();
+        break;
+    case CAL_E_REF_NAN:
+        snprintf(m, sizeof(m), "Enter the %s reference value first.", pt);
+        cal_status(m, -1);
+        break;
+    case CAL_E_REF_RANGE:
+        snprintf(m, sizeof(m), "The reference must be between -327.67 and"
+                 " 327.67 %s (limit of the card). Use a reference inside"
+                 " this range.", t ? t->ref_unit : "");
+        cal_status(m, -1);
+        break;
+    case CAL_E_NOSIGNAL:
+        snprintf(m, sizeof(m), "No valid signal on CH%d (open or out of"
+                 " range). Connect the reference first.", cal.ch + 1);
+        cal_status(m, -1);
+        break;
+    case CAL_E_REF_ORDER:
+        cal_status("The HIGH reference must be higher than the LOW reference.",
+                   -1);
+        break;
+    case CAL_E_NOCHANGE:
+        snprintf(m, sizeof(m), "The input has not changed since the other"
+                 " point was captured. Apply the %s reference first.", pt);
+        cal_status(m, -1);
+        break;
+    case CAL_E_WRITE:
+    case CAL_E_CARD:
+        cal_status("The card did not answer - the point was NOT captured."
+                   " Try again.", -1);
+        break;
+    default:
+        break;
+    }
+    cal_ui_update();
+    cal_show_live();
 }
 
-static void cal_end_cb(lv_event_t *e)
+/* twice a second while the page is open (from scr_menu_refresh) */
+static void cal_poll(void)
 {
-    LV_UNUSED(e);
-    int card  = (int)lv_dropdown_get_selected(dd_scard);
-    mb_service_write(g_cfg.slave_base + card, REG_CAL_SELECT, 0);
-    cal_active = 0;
-    cal_buttons_enable(0);
-    cal_status("Calibration stopped - card unchanged", 0);
-    event_log("CAL", "Calibration stopped by operator");
-    lv_label_set_text(lbl_calcount, "-");
-}
+    if (!cal_page) return;
+    if (!lv_obj_is_valid(lbl_calval)) { cal_page = 0; return; }
 
-/* typical calibration reference points per input type */
-static void cal_type_change_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    int type = (int)lv_dropdown_get_selected(dd_caltype) + 1;
-    const char *lo = "0", *hi = "100";
-
-    switch (type) {
-    case 12: lo = "0"; hi = "20";  break;   /* 0-20 mA */
-    case 13: lo = "4"; hi = "20";  break;   /* 4-20 mA */
-    case 14: lo = "0"; hi = "300"; break;   /* ohms    */
-    case 15: lo = "0"; hi = "50";  break;   /* 50 mV   */
-    case 16: lo = "0"; hi = "100"; break;   /* 100 mV  */
-    case 17: lo = "0"; hi = "250"; break;   /* 250 mV  */
-    case 18: lo = "0"; hi = "5";   break;   /* 0-5 V   */
-    case 19: lo = "0"; hi = "10";  break;   /* 0-10 V  */
-    default: break;                          /* TC/RTD: 0 and 100 */
+    if (cal.type < 0) {                 /* card silent: look again every 3 s */
+        if (cal.mode == CAL_IDLE && ++cal_wait >= 6) cal_pick();
+        return;
     }
-    lv_textarea_set_text(ta_clo, lo);
-    lv_textarea_set_text(ta_chi, hi);
+    if (cal.type == 0) return;
+    if (cal_miss >= 3 && ++cal_wait < 6) return;
+    cal_wait = 0;
+
+    cal_res_t r = cal_sess_poll(&cal, &cal_io);
+    cal_miss = (r == CAL_R_OK) ? 0 : cal_miss + 1;
+    cal_show_live();
+
+    if (cal_arm_key && ++cal_arm_age > 20) cal_arm_key = 0;   /* 10 s */
+
+    /* as-left: the reading a few seconds after the card stored the result */
+    if (cal_verify > 0 && --cal_verify == 0) {
+        const cal_type_t *t = cal_type(cal.type);
+        char now[24], was[24], ref[24], m[280];
+        if (!t || !cal_sess_signal_ok(&cal)) {
+            cal_status("Calibration stored on the card. (The reading could"
+                       " not be checked - apply a reference to verify.)", 1);
+            return;
+        }
+        cal_fmt(now, sizeof(now), cal.reading);
+        cal_fmt(was, sizeof(was), cal.done_before);
+        snprintf(ref, sizeof(ref), "%.2f", (double)cal.done_ref);
+        event_log("CAL", "Card %d CH%d %s; as-left %s %s at ref %s %s;"
+                  " as-found %s %s", cal_card + 1, cal.ch + 1,
+                  mb_type_name((unsigned)cal.type), now, t->read_log,
+                  ref, t->ref_log, was, t->read_log);
+        snprintf(m, sizeof(m),
+                 "Calibration complete.\n"
+                 "With the %s %s reference applied, CH%d now reads %s %s"
+                 " (before: %s %s).\n"
+                 "It applies to every %s channel of card %d.",
+                 ref, t->ref_unit, cal.ch + 1, now, t->read_unit,
+                 was, t->read_unit, mb_type_name((unsigned)cal.type),
+                 cal_card + 1);
+        cal_status(m, 1);
+    }
 }
 
 /* absolutely-positioned button for the single-screen calibration page */
 static lv_obj_t *cal_btn(int x, int y, int w, const char *txt,
-                         lv_event_cb_t cb, bool primary)
+                         lv_event_cb_t cb, intptr_t ud)
 {
     lv_obj_t *btn = lv_button_create(panel);
     lv_obj_set_size(btn, w, 44);
     lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_bg_color(btn, primary ? COL_ACCENT : COL_PANEL, 0);
+    lv_obj_set_style_bg_color(btn, COL_PANEL, 0);
     lv_obj_set_style_border_color(btn, COL_BORDER, 0);
-    lv_obj_set_style_border_width(btn, primary ? 0 : 1, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_style_opa(btn, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)ud);
     lv_obj_t *l = lv_label_create(btn);
     lv_label_set_text(l, txt);
-    lv_obj_set_style_text_color(l, primary ? COL_BG : COL_TEXT, 0);
+    lv_obj_set_style_text_color(l, COL_TEXT, 0);
     lv_obj_set_style_text_font(l, &font_units_14, 0);
     lv_obj_center(l);
     return btn;
@@ -2211,16 +2573,82 @@ static lv_obj_t *cal_lbl(int x, int y, const char *txt)
     return l;
 }
 
-/* leaving the calibration page abandons any running session: clear the
- * card's cal-select register so it doesn't stay stuck in calibration
- * mode. Uses the captured slave, not the (being-deleted) dropdown. */
+static lv_obj_t *cal_dd(int x, int y, int w, const char *opts)
+{
+    lv_obj_t *dd = lv_dropdown_create(panel);
+    lv_dropdown_set_options(dd, opts);
+    lv_obj_set_size(dd, w, 42);
+    lv_obj_set_pos(dd, x, y);
+    lv_obj_set_style_bg_color(dd, COL_BG, 0);
+    lv_obj_set_style_text_color(dd, COL_TEXT, 0);
+    lv_obj_set_style_border_color(dd, COL_BORDER, 0);
+    lv_obj_set_style_opa(dd, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_t *l = lv_dropdown_get_list(dd);
+    lv_obj_set_style_bg_color(l, COL_PANEL, 0);
+    lv_obj_set_style_text_color(l, COL_TEXT, 0);
+    lv_obj_set_style_max_height(l, 220, 0);
+    lv_obj_add_event_cb(dd, cal_pick_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return dd;
+}
+
+static lv_obj_t *cal_badge_new(int x, int y, const char *num)
+{
+    lv_obj_t *b = lv_obj_create(panel);
+    lv_obj_set_size(b, 28, 28);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_bg_color(b, COL_PANEL, 0);
+    lv_obj_set_style_border_width(b, 2, 0);
+    lv_obj_set_style_border_color(b, COL_BORDER, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, num);
+    lv_obj_set_style_text_font(l, &font_units_14, 0);
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return b;
+}
+
+static lv_obj_t *cal_ref_ta(int x, int y)
+{
+    lv_obj_t *ta = lv_textarea_create(panel);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_max_length(ta, 8);
+    lv_obj_set_size(ta, 100, 42);
+    lv_obj_set_pos(ta, x, y);
+    lv_obj_set_style_bg_color(ta, COL_BG, 0);
+    lv_obj_set_style_text_color(ta, COL_TEXT, 0);
+    lv_obj_set_style_border_color(ta, COL_BORDER, 0);
+    lv_obj_set_style_opa(ta, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(ta, ta_event_cb, LV_EVENT_ALL, NULL);
+    ta_numeric(ta);
+    return ta;
+}
+
+static lv_obj_t *cal_box(int x, int y, int w, int h)
+{
+    lv_obj_t *b = lv_obj_create(panel);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_bg_color(b, COL_PANEL, 0);
+    lv_obj_set_style_border_color(b, COL_BORDER, 0);
+    lv_obj_set_style_radius(b, 8, 0);
+    lv_obj_set_style_pad_all(b, 10, 0);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    return b;
+}
+
+/* leaving the page abandons a running session: clear the card's cal-select
+ * register so it does not stay in calibration mode */
 static void cal_page_delete_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    if (cal_active) {
-        mb_service_write(cal_slave, REG_CAL_SELECT, 0);
-        cal_active = 0;
-        event_log("CAL", "Calibration page left - session ended");
+    cal_page = 0;
+    if (cal.mode != CAL_IDLE) {
+        cal_sess_stop(&cal, &cal_io);
+        event_log("CAL", "Calibration page left; card %d CH%d; session"
+                  " cancelled; card unchanged", cal_card + 1, cal.ch + 1);
     }
 }
 
@@ -2238,144 +2666,78 @@ static void build_cal_form(void)
         len += snprintf(cards_opt + len, sizeof(cards_opt) - (size_t)len,
                         "%d%s", i + 1, i < g_cfg.cards - 1 ? "\n" : "");
 
-    char topts[280];
-    int tlen = 0;
-    topts[0] = 0;
-    for (unsigned t = 1; t < 20 && tlen < (int)sizeof(topts) - 1; t++)
-        tlen += snprintf(topts + tlen, sizeof(topts) - (size_t)tlen, "%s%s",
-                         mb_type_name(t), t < 19 ? "\n" : "");
-
-    /* ---- left column: controls ---- */
+    /* ---- left: what to calibrate and the steps ---- */
     cal_lbl(0, 12, "Card");
-    dd_scard = lv_dropdown_create(panel);
-    lv_dropdown_set_options(dd_scard, cards_opt);
-    lv_obj_set_size(dd_scard, 74, 42);
-    lv_obj_set_pos(dd_scard, 48, 0);
-    lv_obj_set_style_bg_color(dd_scard, COL_BG, 0);
-    lv_obj_set_style_text_color(dd_scard, COL_TEXT, 0);
-    lv_obj_set_style_border_color(dd_scard, COL_BORDER, 0);
-    lv_obj_t *sl = lv_dropdown_get_list(dd_scard);
-    lv_obj_set_style_bg_color(sl, COL_PANEL, 0);
-    lv_obj_set_style_text_color(sl, COL_TEXT, 0);
+    dd_calcard = cal_dd(44, 0, 70, cards_opt);
+    cal_lbl(128, 12, "Channel");
+    dd_calch = cal_dd(194, 0, 100,
+                      "CH1\nCH2\nCH3\nCH4\nCH5\nCH6\nCH7\nCH8");
 
-    cal_lbl(140, 12, "Type");
-    dd_caltype = lv_dropdown_create(panel);
-    lv_dropdown_set_options(dd_caltype, topts);
-    lv_dropdown_set_selected(dd_caltype, 8);   /* Pt-100 */
-    lv_obj_set_size(dd_caltype, 180, 42);
-    lv_obj_set_pos(dd_caltype, 190, 0);
-    lv_obj_set_style_bg_color(dd_caltype, COL_BG, 0);
-    lv_obj_set_style_text_color(dd_caltype, COL_TEXT, 0);
-    lv_obj_set_style_border_color(dd_caltype, COL_BORDER, 0);
-    lv_obj_t *tl = lv_dropdown_get_list(dd_caltype);
-    lv_obj_set_style_bg_color(tl, COL_PANEL, 0);
-    lv_obj_set_style_text_color(tl, COL_TEXT, 0);
-    lv_obj_set_style_max_height(tl, 200, 0);
-    lv_obj_add_event_cb(dd_caltype, cal_type_change_cb,
-                        LV_EVENT_VALUE_CHANGED, NULL);
+    btn_cal2 = cal_btn(0, 54, 182, "2-point calibration", cal_start_cb, CAL_TWO);
+    btn_cal1 = cal_btn(190, 54, 182, "1-point trim", cal_start_cb, CAL_TRIM);
 
-    cal_btn(0, 58, 180, LV_SYMBOL_PLAY "  Start", cal_start_cb, true);
-    cal_btn(190, 58, 180, LV_SYMBOL_STOP "  Stop calibration",
-            cal_end_cb, false);
+    bdg_lo  = cal_badge_new(0, 119, "1");
+    lbl_plo = cal_lbl(36, 124, "LOW");
+    ta_clo  = cal_ref_ta(82, 112);
+    lbl_ulo = cal_lbl(188, 124, "");
+    btn_cap_lo = cal_btn(222, 112, 150, LV_SYMBOL_DOWNLOAD "  Capture LOW",
+                         cal_capture_cb, 0);
 
-    /* step 1: LOW */
-    lv_obj_t *bd1 = lv_obj_create(panel);
-    lv_obj_set_size(bd1, 26, 26);
-    lv_obj_set_pos(bd1, 0, 128);
-    lv_obj_set_style_radius(bd1, 13, 0);
-    lv_obj_set_style_bg_color(bd1, COL_ACCENT, 0);
-    lv_obj_set_style_border_width(bd1, 0, 0);
-    lv_obj_remove_flag(bd1, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *bn1 = lv_label_create(bd1);
-    lv_label_set_text(bn1, "1");
-    lv_obj_set_style_text_color(bn1, COL_BG, 0);
-    lv_obj_center(bn1);
+    bdg_hi  = cal_badge_new(0, 173, "2");
+    lbl_phi = cal_lbl(36, 178, "HIGH");
+    ta_chi  = cal_ref_ta(82, 166);
+    lbl_uhi = cal_lbl(188, 178, "");
+    btn_cap_hi = cal_btn(222, 166, 150, LV_SYMBOL_DOWNLOAD "  Capture HIGH",
+                         cal_capture_cb, 1);
 
-    cal_lbl(36, 132, "LOW ref");
-    ta_clo = lv_textarea_create(panel);
-    lv_textarea_set_one_line(ta_clo, true);
-    lv_textarea_set_text(ta_clo, "0");
-    lv_obj_set_size(ta_clo, 90, 42);
-    lv_obj_set_pos(ta_clo, 100, 120);
-    lv_obj_set_style_bg_color(ta_clo, COL_BG, 0);
-    lv_obj_set_style_text_color(ta_clo, COL_TEXT, 0);
-    lv_obj_set_style_border_color(ta_clo, COL_BORDER, 0);
-    lv_obj_add_event_cb(ta_clo, ta_event_cb, LV_EVENT_ALL, NULL);
-    ta_numeric(ta_clo);
-    btn_cap_lo = cal_btn(200, 120, 170, LV_SYMBOL_DOWNLOAD "  Capture LOW",
-                         cal_low_cb, false);
-    lv_obj_set_style_opa(btn_cap_lo, LV_OPA_40, LV_STATE_DISABLED);
+    lbl_calhint = cal_lbl(0, 218, "");
+    lv_obj_set_style_text_font(lbl_calhint, &font_units_12, 0);
+    lv_obj_set_width(lbl_calhint, 372);
+    lv_label_set_long_mode(lbl_calhint, LV_LABEL_LONG_WRAP);
 
-    /* step 2: HIGH */
-    lv_obj_t *bd2 = lv_obj_create(panel);
-    lv_obj_set_size(bd2, 26, 26);
-    lv_obj_set_pos(bd2, 0, 190);
-    lv_obj_set_style_radius(bd2, 13, 0);
-    lv_obj_set_style_bg_color(bd2, COL_ACCENT, 0);
-    lv_obj_set_style_border_width(bd2, 0, 0);
-    lv_obj_remove_flag(bd2, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *bn2 = lv_label_create(bd2);
-    lv_label_set_text(bn2, "2");
-    lv_obj_set_style_text_color(bn2, COL_BG, 0);
-    lv_obj_center(bn2);
+    btn_calstop = cal_btn(0, 262, 182, LV_SYMBOL_CLOSE "  Cancel calibration",
+                          cal_stop_cb, 0);
 
-    cal_lbl(36, 194, "HIGH ref");
-    ta_chi = lv_textarea_create(panel);
-    lv_textarea_set_one_line(ta_chi, true);
-    lv_textarea_set_text(ta_chi, "100");
-    lv_obj_set_size(ta_chi, 90, 42);
-    lv_obj_set_pos(ta_chi, 100, 182);
-    lv_obj_set_style_bg_color(ta_chi, COL_BG, 0);
-    lv_obj_set_style_text_color(ta_chi, COL_TEXT, 0);
-    lv_obj_set_style_border_color(ta_chi, COL_BORDER, 0);
-    lv_obj_add_event_cb(ta_chi, ta_event_cb, LV_EVENT_ALL, NULL);
-    ta_numeric(ta_chi);
-    btn_cap_hi = cal_btn(200, 182, 170, LV_SYMBOL_DOWNLOAD "  Capture HIGH",
-                         cal_high_cb, false);
-    lv_obj_set_style_opa(btn_cap_hi, LV_OPA_40, LV_STATE_DISABLED);
+    /* ---- right: live reading and guidance ---- */
+    lv_obj_t *vbox = cal_box(392, 0, 368, 150);
 
-    /* ---- right column: live count + status ---- */
-    lv_obj_t *cbox = lv_obj_create(panel);
-    lv_obj_set_size(cbox, 330, 96);
-    lv_obj_set_pos(cbox, 400, 0);
-    lv_obj_set_style_bg_color(cbox, COL_PANEL, 0);
-    lv_obj_set_style_border_color(cbox, COL_BORDER, 0);
-    lv_obj_set_style_radius(cbox, 8, 0);
-    lv_obj_remove_flag(cbox, LV_OBJ_FLAG_SCROLLABLE);
+    lbl_calttl = lv_label_create(vbox);
+    lv_label_set_text(lbl_calttl, "");
+    lv_obj_set_style_text_font(lbl_calttl, &font_units_12, 0);
+    lv_obj_set_style_text_color(lbl_calttl, COL_MUTED, 0);
+    lv_obj_align(lbl_calttl, LV_ALIGN_TOP_LEFT, 0, 0);
 
-    lv_obj_t *cc = lv_label_create(cbox);
-    lv_label_set_text(cc, "ADC count (CH1)");
-    lv_obj_set_style_text_font(cc, &font_units_12, 0);
-    lv_obj_set_style_text_color(cc, COL_MUTED, 0);
-    lv_obj_align(cc, LV_ALIGN_TOP_LEFT, 6, 2);
+    lbl_calchip = lv_label_create(vbox);
+    lv_label_set_text(lbl_calchip, "");
+    lv_obj_set_style_text_font(lbl_calchip, &font_units_12, 0);
+    lv_obj_align(lbl_calchip, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-    lbl_calcount = lv_label_create(cbox);
-    lv_label_set_text(lbl_calcount, "-");
-    lv_obj_set_style_text_font(lbl_calcount, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(lbl_calcount, COL_ACCENT, 0);
-    lv_obj_align(lbl_calcount, LV_ALIGN_CENTER, 0, 10);
+    lbl_calval = lv_label_create(vbox);
+    lv_label_set_text(lbl_calval, "----");
+    lv_obj_set_style_text_font(lbl_calval, &font_units_28, 0);
+    lv_obj_set_style_text_color(lbl_calval, COL_TEXT, 0);
+    lv_obj_align(lbl_calval, LV_ALIGN_CENTER, 0, -8);
 
-    lv_obj_t *sbox = lv_obj_create(panel);
-    lv_obj_set_size(sbox, 330, 130);
-    lv_obj_set_pos(sbox, 400, 108);
-    lv_obj_set_style_bg_color(sbox, COL_PANEL, 0);
-    lv_obj_set_style_border_color(sbox, COL_BORDER, 0);
-    lv_obj_set_style_radius(sbox, 8, 0);
-    lv_obj_set_style_pad_all(sbox, 10, 0);
-    lv_obj_remove_flag(sbox, LV_OBJ_FLAG_SCROLLABLE);
+    lbl_calsig = lv_label_create(vbox);
+    lv_label_set_text(lbl_calsig, "");
+    lv_obj_set_style_text_font(lbl_calsig, &font_units_14, 0);
+    lv_obj_align(lbl_calsig, LV_ALIGN_BOTTOM_LEFT, 0, -18);
 
+    lbl_calerr = lv_label_create(vbox);
+    lv_label_set_text(lbl_calerr, "");
+    lv_obj_set_style_text_font(lbl_calerr, &font_units_12, 0);
+    lv_obj_set_style_text_color(lbl_calerr, COL_MUTED, 0);
+    lv_obj_align(lbl_calerr, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    lv_obj_t *sbox = cal_box(392, 158, 368, 148);
     lbl_calstat = lv_label_create(sbox);
-    lv_label_set_text(lbl_calstat,
-        "Select type, press Start. Apply references to CH1 and capture"
-        " LOW then HIGH. Result is shared to all channels of the"
-        " same input family.");
+    lv_label_set_text(lbl_calstat, "");
     lv_obj_set_style_text_font(lbl_calstat, &font_units_14, 0);
-    lv_obj_set_style_text_color(lbl_calstat, COL_MUTED, 0);
     lv_obj_set_width(lbl_calstat, LV_PCT(100));
     lv_label_set_long_mode(lbl_calstat, LV_LABEL_LONG_WRAP);
 
-    /* captures stay disabled until a session is started */
-    cal_buttons_enable(cal_active ? 1 : 0);
+    cal_page = 1;
+    cal_pick();
 }
 
 static void build_regs_form(void)
@@ -3911,18 +4273,39 @@ void scr_menu_refresh(void)
         }
     }
 
-    /* live ADC count while a calibration session runs (once a second) */
-    static int tick;
-    if (!cal_active) return;
-    if (!lv_obj_is_valid(lbl_calcount)) { cal_active = 0; return; }
-    if (++tick < 2) return;
-    tick = 0;
-
-    int card  = (int)lv_dropdown_get_selected(dd_scard);
-    uint16_t cnt;
-    if (mb_service_read(g_cfg.slave_base + card, 3,
-                        REG_CAL_COUNT, 1, &cnt) == 0)
-        lv_label_set_text_fmt(lbl_calcount, "%d", (int16_t)cnt);
-    else
-        lv_label_set_text(lbl_calcount, "----");
+    cal_poll();       /* live reading on the calibration page */
 }
+
+#ifdef RECORDER_SIM
+/* PC simulator only: drive the calibration page from a script (main.c,
+ * PR40_SCRIPT) so every state can be screenshotted and checked. */
+void scr_menu_debug(const char *cmd)
+{
+    float f;
+    int   n, t;
+    char  buf[16];
+
+    if (!strcmp(cmd, "cal")) {
+        page_open(svc_icons[S_CAL], svc_names[S_CAL], 1);
+        build_cal_form();
+        return;
+    }
+    if (!cal_page) return;
+
+    if (sscanf(cmd, "ch %d", &n) == 1) {
+        lv_dropdown_set_selected(dd_calch, (uint32_t)(n - 1));
+        cal_pick();
+    }
+    else if (!strcmp(cmd, "start2")) lv_obj_send_event(btn_cal2, LV_EVENT_CLICKED, NULL);
+    else if (!strcmp(cmd, "start1")) lv_obj_send_event(btn_cal1, LV_EVENT_CLICKED, NULL);
+    else if (!strcmp(cmd, "lo"))     lv_obj_send_event(btn_cap_lo, LV_EVENT_CLICKED, NULL);
+    else if (!strcmp(cmd, "hi"))     lv_obj_send_event(btn_cap_hi, LV_EVENT_CLICKED, NULL);
+    else if (!strcmp(cmd, "stop"))   lv_obj_send_event(btn_calstop, LV_EVENT_CLICKED, NULL);
+    else if (sscanf(cmd, "in %f", &f) == 1)     card_sim_set_input(cal_card, cal.ch, f);
+    else if (sscanf(cmd, "open %d", &n) == 1)   card_sim_set_open(cal_card, cal.ch, n);
+    else if (sscanf(cmd, "type %d %d", &n, &t) == 2) card_sim_set_type(cal_card, n - 1, t);
+    else if (sscanf(cmd, "reflo %15s", buf) == 1) lv_textarea_set_text(ta_clo, buf);
+    else if (sscanf(cmd, "refhi %15s", buf) == 1) lv_textarea_set_text(ta_chi, buf);
+}
+#endif
+

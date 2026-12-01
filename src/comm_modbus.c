@@ -10,6 +10,9 @@
 #include "data_model.h"
 #include "alarm.h"
 #include "events.h"
+#ifdef RECORDER_SIM
+#include "card_sim.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
@@ -271,6 +274,11 @@ static int mb_write_reg(serial_t h, int slave, int addr, uint16_t val)
 
 int mb_service_read(int slave, int fc, int addr, int n, uint16_t *out)
 {
+#ifdef RECORDER_SIM
+    /* PC simulator in demo mode: the service pages talk to a simulated card */
+    if (g_cfg.source != SRC_MODBUS)
+        return card_sim_read(slave - g_cfg.slave_base, fc, addr, n, out);
+#endif
     if (g_cfg.source != SRC_MODBUS || n < 1 || n > 32) return -1;
     pthread_mutex_lock(&bus_mtx);
     int rc = (bus == SERIAL_BAD) ? -1
@@ -281,6 +289,10 @@ int mb_service_read(int slave, int fc, int addr, int n, uint16_t *out)
 
 int mb_service_write(int slave, int addr, uint16_t val)
 {
+#ifdef RECORDER_SIM
+    if (g_cfg.source != SRC_MODBUS)
+        return card_sim_write(slave - g_cfg.slave_base, addr, val);
+#endif
     if (g_cfg.source != SRC_MODBUS) return -1;
     pthread_mutex_lock(&bus_mtx);
     int rc = (bus == SERIAL_BAD) ? -1

@@ -47,6 +47,15 @@ const char *mb_type_name(unsigned code);
 #define REG_CAL_LO     162  /* write LOW reference x100  (self-clearing) */
 #define REG_CAL_HI     163  /* write HIGH reference x100 (self-clearing) */
 #define REG_CAL_OFFSET 165  /* write offset-trim reference x100 */
+
+/* card input registers (FC04) used by the calibration page */
+#define IR_CAL_RAW     9    /* 2 regs: full 32-bit ADC code of the cal channel */
+#define IR_STATUS      16   /* per channel status flags */
+#define IR_PV_FLOAT    50   /* 2 regs per channel: reading as float, hi word first */
+#define CARD_ST_OPEN   0x0002
+#define CARD_ST_OVER   0x0004
+#define CARD_ST_UNDER  0x0008
+#define CARD_ST_OFF    0x0020
 /* card communication settings (applied by the save key) */
 #define REG_COMM_SLAVE 200  /* card's Modbus slave address */
 #define REG_COMM_BAUD  201  /* 1=9600 2=19200 3=38400 4=57600 5=115200 */

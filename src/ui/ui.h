@@ -102,4 +102,10 @@ void scr_alarm_refresh(void);
 void scr_menu_build(lv_obj_t *parent);
 void scr_menu_refresh(void);
 
+#ifdef RECORDER_SIM
+/* PC simulator only: scripted UI checks (see PR40_SCRIPT in main.c) */
+void ui_debug_view(int id);
+void scr_menu_debug(const char *cmd);
+#endif
+
 #endif

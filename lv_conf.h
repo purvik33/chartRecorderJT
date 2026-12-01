@@ -46,4 +46,9 @@
 /* decode the embedded brand logo (PNG) */
 #define LV_USE_LODEPNG 1
 
+/* PC simulator only: screen capture for scripted UI checks (PR40_SCRIPT) */
+#ifdef RECORDER_SIM
+#define LV_USE_SNAPSHOT 1
+#endif
+
 #endif /* LV_CONF_H */

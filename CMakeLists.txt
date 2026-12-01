@@ -29,6 +29,7 @@ add_executable(recorder_ui
     src/data_model.c
     src/config.c
     src/alarm.c
+    src/cal_logic.c
     src/logger.c
     src/comm_sim.c
     src/comm_modbus.c
@@ -58,6 +59,10 @@ add_executable(recorder_ui
     src/ui/scr_menu.c
 )
 target_include_directories(recorder_ui PRIVATE src)
+if(NOT PI_BUILD)
+    # simulated input card: lets the service / calibration pages run on the PC
+    target_sources(recorder_ui PRIVATE src/card_sim.c)
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(recorder_ui PRIVATE lvgl Threads::Threads m)
 if(WIN32)

@@ -84,6 +84,59 @@ static void sd_notify_raw(const char *state)
 static void sd_notify_raw(const char *state) { (void)state; }
 #endif
 
+#ifdef RECORDER_SIM
+/* ---- scripted UI check (PC simulator only) --------------------------------
+ * PR40_SCRIPT="menu;cal;ch 3;start2;wait;shot a.bmp;quit" runs one command
+ * every 700 ms: "menu" opens the menu view, "shot <file>" saves the screen
+ * as a BMP, "wait" does nothing, "quit" exits; anything else goes to
+ * scr_menu_debug(). Lets a UI change be checked without clicking through. */
+static char  script_buf[1024];
+static char *script_pos;
+
+static void script_shot(const char *file)
+{
+    lv_draw_buf_t *snap = lv_snapshot_take(lv_screen_active(),
+                                           LV_COLOR_FORMAT_ARGB8888);
+    if (!snap) return;
+    uint32_t w = snap->header.w, h = snap->header.h;
+    FILE *f = fopen(file, "wb");
+    if (f) {
+        uint32_t size = w * h * 4;
+        uint8_t hd[54] = { 'B', 'M' };
+        uint32_t v;
+        v = 54 + size; memcpy(hd + 2, &v, 4);
+        v = 54;        memcpy(hd + 10, &v, 4);
+        v = 40;        memcpy(hd + 14, &v, 4);
+        memcpy(hd + 18, &w, 4);
+        int32_t nh = -(int32_t)h;       /* top-down rows */
+        memcpy(hd + 22, &nh, 4);
+        hd[26] = 1; hd[28] = 32;
+        memcpy(hd + 34, &size, 4);
+        fwrite(hd, 1, 54, f);
+        for (uint32_t y = 0; y < h; y++)
+            fwrite(snap->data + y * snap->header.stride, 1, w * 4, f);
+        fclose(f);
+    }
+    lv_draw_buf_destroy(snap);
+}
+
+static void script_tick(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    if (!script_pos || !*script_pos) return;
+    char *cmd = script_pos;
+    char *end = strchr(cmd, ';');
+    if (end) { *end = 0; script_pos = end + 1; } else script_pos = NULL;
+    while (*cmd == ' ') cmd++;
+
+    if (!strcmp(cmd, "menu"))              ui_debug_view(VIEW_MENU);
+    else if (!strncmp(cmd, "shot ", 5))    script_shot(cmd + 5);
+    else if (!strcmp(cmd, "wait"))         { }
+    else if (!strcmp(cmd, "quit"))         exit(0);
+    else                                   scr_menu_debug(cmd);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     chdir_to_exe();
@@ -91,6 +144,11 @@ int main(int argc, char **argv)
 
     data_model_init();
     config_load();     /* recorder.ini: comm, channels, brand */
+#ifdef RECORDER_SIM
+    /* a scripted UI check always runs against the simulated cards, whatever
+     * recorder.ini says (in memory only - nothing is saved) */
+    if (getenv("PR40_SCRIPT")) { g_cfg.source = SRC_SIM; g_cfg.cards = 2; }
+#endif
 
     lv_init();
     lv_tick_set_cb(tick_cb);
@@ -131,6 +189,17 @@ int main(int argc, char **argv)
 
     sd_notify_raw("READY=1");          /* tell systemd we are up */
     time_t last_wd = 0;
+
+#ifdef RECORDER_SIM
+    {
+        const char *sc = getenv("PR40_SCRIPT");
+        if (sc && *sc) {
+            snprintf(script_buf, sizeof(script_buf), "%s", sc);
+            script_pos = script_buf;
+            lv_timer_create(script_tick, 700, NULL);
+        }
+    }
+#endif
 
     while (1) {
         uint32_t wait = lv_timer_handler();

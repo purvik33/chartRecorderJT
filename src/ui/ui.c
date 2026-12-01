@@ -201,6 +201,16 @@ static void build_view(void)
     }
 }
 
+#ifdef RECORDER_SIM
+/* PC simulator only: jump straight to a view (scripted UI checks) */
+void ui_debug_view(int id)
+{
+    if (id < 0 || id >= VIEW_COUNT) return;
+    cur_view = (view_id_t)id;
+    build_view();
+}
+#endif
+
 static void nav_cb(lv_event_t *e)
 {
     view_id_t id = (view_id_t)(intptr_t)lv_event_get_user_data(e);
