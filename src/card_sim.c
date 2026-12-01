@@ -9,6 +9,7 @@
 
 typedef struct {
     uint8_t type[NCH];
+    uint16_t zero[NCH], span[NCH];
     float   input[NCH];        /* applied signal, calibration units */
     uint8_t open[NCH];
     float   p0[NTYPE], p1[NTYPE];
@@ -21,6 +22,21 @@ typedef struct {
 static card_t cards[CARD_SIM_CARDS];
 static int    inited;
 static int    noise = 150;
+static int    bitmap_on = 1;   /* 0 = model older firmware without IR 24/25 */
+
+/* the card reloads these when a channel's type is changed */
+static uint16_t def_zero(int type) { (void)type; return 0; }
+static uint16_t def_span(int type) { return (uint16_t)(1000 + 10 * type); }
+
+/* store a calibration for a type and every type sharing its group */
+static void store_group(card_t *c, int ty, float p0, float p1)
+{
+    int g = cal_group(ty);
+    for (int t = 1; t < NTYPE; t++)
+        if (t == ty || (g && cal_group(t) == g)) {
+            c->p0[t] = p0; c->p1[t] = p1; c->valid[t] = 1;
+        }
+}
 
 /* an uncalibrated card reads a little high: +0.6 % gain, +0.2 % of span */
 #define GAIN_ERR 1.006f
@@ -66,12 +82,15 @@ void card_sim_reset(void)
     static const float   def_in[NCH]   = { 23.5f, 74.0f, 12.3f, 16.0f,
                                            7.4f, 9.6f, 3.25f, 11.2f };
     memset(cards, 0, sizeof(cards));
+    bitmap_on = 1;
     for (int k = 0; k < CARD_SIM_CARDS; k++) {
         card_t *c = &cards[k];
         c->cal_ch = -1;
         for (int i = 0; i < NCH; i++) {
             c->type[i]  = def_type[i];
             c->input[i] = def_in[i];
+            c->zero[i]  = (uint16_t)(100 + i);      /* "user" values */
+            c->span[i]  = (uint16_t)(5000 + i);
         }
         for (int t = 0; t < NTYPE; t++) { c->p0[t] = 1.0f; c->p1[t] = 0.0f; }
     }
@@ -110,6 +129,8 @@ int card_sim_read(int card, int fc, int addr, int n, uint16_t *out)
         uint16_t v = 0;
         if (fc == 3) {
             if (a < NCH)                    v = c->type[a];
+            else if (a >= 72 && a < 80)     v = c->zero[a - 72];
+            else if (a >= 96 && a < 104)    v = c->span[a - 96];
             else if (a >= 152 && a < 160)   v = c->type[a - 152] ? c->valid[c->type[a - 152]] : 0;
             else if (a == 160)              v = c->cal_ch >= 0 ? (uint16_t)((c->cal_ch + 1) * 1000 + c->type[c->cal_ch]) : 0;
             else if (a == 161)              v = c->cal_ch >= 0 ? (uint16_t)(int16_t)(raw[c->cal_ch] / 1000) : 0;
@@ -123,6 +144,11 @@ int card_sim_read(int card, int fc, int addr, int n, uint16_t *out)
                 v = (a == 9) ? (uint16_t)((uint32_t)r >> 16) : (uint16_t)((uint32_t)r & 0xFFFF);
             } else if (a >= 16 && a < 24) {
                 v = status_of(c, a - 16);
+            } else if (a == 24 || a == 25) {
+                uint32_t m = 0;
+                for (int t = 1; t < NTYPE; t++) if (c->valid[t]) m |= 1u << t;
+                if (!bitmap_on) m = 0;
+                v = (a == 24) ? (uint16_t)(m & 0xFFFF) : (uint16_t)(m >> 16);
             } else if (a >= 50 && a < 66) {
                 int ch = (a - 50) / 2;
                 union { uint32_t u; float f; } f;
@@ -143,9 +169,8 @@ static void commit(card_t *c)
     float den = c->hi_val - c->lo_val;
     if (den > -1e-9f && den < 1e-9f) return;
     int ty = c->type[c->cal_ch];
-    c->p0[ty] = (c->hi_ref - c->lo_ref) / den;
-    c->p1[ty] = c->lo_ref - c->lo_val * c->p0[ty];
-    c->valid[ty] = 1;
+    float p0 = (c->hi_ref - c->lo_ref) / den;
+    store_group(c, ty, p0, c->lo_ref - c->lo_val * p0);
     c->lo_set = c->hi_set = 0;
 }
 
@@ -156,10 +181,16 @@ int card_sim_write(int card, int addr, uint16_t val)
 
     if (addr < NCH) {
         if (val > CAL_TYPE_MAX) return 0;
-        if (c->type[addr] != val && c->cal_ch == addr) c->cal_ch = -1;
-        c->type[addr] = (uint8_t)val;
+        if (c->type[addr] != val) {
+            if (c->cal_ch == addr) c->cal_ch = -1;
+            c->type[addr] = (uint8_t)val;
+            c->zero[addr] = def_zero((int)val);     /* like the card */
+            c->span[addr] = def_span((int)val);
+        }
         return 0;
     }
+    if (addr >= 72 && addr < 80)  { c->zero[addr - 72] = val; return 0; }
+    if (addr >= 96 && addr < 104) { c->span[addr - 96] = val; return 0; }
     if (addr == 160) {
         if (val == 0) c->cal_ch = -1;
         else {
@@ -184,9 +215,7 @@ int card_sim_write(int card, int addr, uint16_t val)
         float ref = (float)(int16_t)val / 100.0f;
         float nom = nominal_from_raw(c, c->cal_ch, raw_of(c, c->cal_ch));
         float g = c->valid[ty] ? c->p0[ty] : 1.0f;
-        c->p0[ty] = g;
-        c->p1[ty] = ref - nom * g;
-        c->valid[ty] = 1;
+        store_group(c, ty, g, ref - nom * g);
         return 0;
     }
     return 0;
@@ -212,6 +241,7 @@ void card_sim_set_open(int card, int ch, int open)
 }
 
 void card_sim_set_noise(int counts) { noise = counts < 0 ? 0 : counts; }
+void card_sim_set_bitmap(int on)    { bitmap_on = on ? 1 : 0; }
 
 float card_sim_reading(int card, int ch)
 {

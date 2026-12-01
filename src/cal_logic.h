@@ -4,7 +4,8 @@
  * The card (iAI_U8 / iUAI_8CH) calibrates ONE channel at a time and applies
  * the result to every channel of that card set to the SAME input type. The
  * type is always the channel's configured type - the type digits written to
- * the select register are ignored by the card. References are written as
+ * the select register are ignored by the card - so to calibrate a type the
+ * channel is first put on that type (see cal_type_set). References are written as
  * signed int16 x100, in the card's calibration unit:
  *   thermocouples and mV inputs -> mV      RTD -> deg C
  *   mA inputs -> mA    V inputs -> V       resistance -> ohm */
@@ -129,5 +130,47 @@ cal_res_t cal_sess_capture(cal_sess_t *s, const cal_io_t *io, int hi,
 void      cal_sess_stop(cal_sess_t *s, const cal_io_t *io);
 /* 1 when the channel has a usable live signal */
 int       cal_sess_signal_ok(const cal_sess_t *s);
+
+/* ---- calibrating every input type on ONE channel -------------------------
+ * The card (iUAI_8CH app_main.c: cal_store_type) keeps one calibration per
+ * input type in flash and every channel set to that type uses it. So the
+ * factory procedure is: put CH1 on a type, calibrate, next type. Types that
+ * share an amplifier path share one calibration (channel_cal.c: cal_group). */
+
+/* sharing group of a type, 0 = none (off / invalid) */
+int cal_group(int type);
+/* the OTHER types covered by a calibration of `type`; returns how many */
+int cal_group_others(int type, int *out, int max);
+
+/* Does this card keep calibration per input type?
+ *  CAL_MEM_YES     its calibrated-types bitmap (IR 24/25) is in use
+ *  CAL_MEM_UNKNOWN nothing is calibrated yet, cannot tell
+ *  CAL_MEM_NO      a channel is calibrated but the bitmap does not show its
+ *                  type: older firmware that stores calibration per CHANNEL
+ *                  and drops it when the channel's type is changed */
+enum { CAL_MEM_UNKNOWN = 0, CAL_MEM_YES = 1, CAL_MEM_NO = 2 };
+int cal_types_read(const cal_io_t *io, unsigned *bitmap);
+
+/* The calibration channel's own (service) configuration. Changing a
+ * channel's type makes the card reload the default zero / span, so all
+ * three are remembered and put back afterwards. */
+typedef struct {
+    int      saved;
+    int      ch;
+    int      type;
+    uint16_t zero, span;
+} cal_home_t;
+
+cal_res_t cal_home_save(cal_home_t *h, const cal_io_t *io, int ch);
+/* put the channel on `type` (1..19) for calibration; read back to confirm */
+cal_res_t cal_type_set(const cal_io_t *io, int ch, int type);
+/* CAL_R_OK = the channel is (back) on its service configuration */
+cal_res_t cal_home_restore(const cal_home_t *h, const cal_io_t *io);
+
+/* The service configuration is also kept in a small file while the channel
+ * is on another type, so a power cut in the middle of a calibration cannot
+ * leave the channel on the wrong type. 0 = ok */
+int cal_home_store(const char *path, int card, const cal_home_t *h);
+int cal_home_load(const char *path, int *card, cal_home_t *h);
 
 #endif

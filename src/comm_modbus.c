@@ -10,11 +10,13 @@
 #include "data_model.h"
 #include "alarm.h"
 #include "events.h"
+#include "cal_logic.h"
 #ifdef RECORDER_SIM
 #include "card_sim.h"
 #endif
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <pthread.h>
 
 #ifdef _WIN32
@@ -432,6 +434,40 @@ void comm_refresh_types(int card)
     data_unlock();
 }
 
+/* ---- interrupted calibration: put the channel back (see comm.h) ---- */
+static volatile int cal_hold;
+
+void comm_cal_hold(int on) { cal_hold = on; }
+
+static int rec_rd(void *ctx, int fc, int addr, int n, uint16_t *out)
+{
+    return mb_service_read(*(int *)ctx, fc, addr, n, out);
+}
+static int rec_wr(void *ctx, int addr, uint16_t val)
+{
+    return mb_service_write(*(int *)ctx, addr, val);
+}
+
+int comm_cal_recover(void)
+{
+    cal_home_t h;
+    int card;
+    if (cal_home_load(CAL_HOME_FILE, &card, &h) != 0) return 0;
+    if (card >= g_cfg.cards) { remove(CAL_HOME_FILE); return 0; }
+
+    int slave = g_cfg.slave_base + card;
+    cal_io_t io = { rec_rd, rec_wr, &slave };
+    mb_service_write(slave, REG_CAL_SELECT, 0);      /* end any cal session */
+    if (cal_home_restore(&h, &io) != CAL_R_OK) return -1;
+
+    remove(CAL_HOME_FILE);
+    comm_refresh_types(card);
+    event_log("CAL", "Card %d CH%d set back to %s after an interrupted"
+              " calibration", card + 1, h.ch + 1,
+              mb_type_name((unsigned)h.type));
+    return 1;
+}
+
 static float regs_to_float(const uint16_t *r)
 {
     union { uint32_t u; float f; } v;
@@ -494,6 +530,17 @@ void *comm_modbus_thread(void *arg)
                  * run without the lock held) */
                 for (int card = 0; card < g_cfg.cards; card++)
                     comm_refresh_types(card);
+            }
+        }
+
+        /* a calibration that was cut short (power off) left CH1 of a card
+         * on another input type: put it back, retrying until it works */
+        {
+            static time_t rec_last;
+            time_t tn = time(NULL);
+            if (!cal_hold && tn - rec_last >= 10) {
+                rec_last = tn;
+                comm_cal_recover();
             }
         }
 

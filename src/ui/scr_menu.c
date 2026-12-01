@@ -2054,16 +2054,20 @@ static void reg_write_cb(lv_event_t *e)
 }
 
 /* ---- guided input calibration -------------------------------------------
- * Pick a card and a channel; the page shows what that channel is set to on
- * the card, its live reading, and whether the card holds a user calibration.
+ * Calibration is always done on CH1 of a card: the card keeps one
+ * calibration per input type and every channel set to that type uses it.
+ * Pick the card and the INPUT TYPE; the page puts CH1 on that type, shows
+ * its live reading and whether the card already holds a calibration for it.
  *   2-point calibration : apply a LOW then a HIGH reference
  *   1-point trim        : apply one reference, only the offset is corrected
- * The card calibrates the channel as the type it is CONFIGURED for and
- * applies the result to every channel of that card with the same type.
+ * CH1's own type, zero and span are put back when the page is left (and by
+ * the comm thread after a power cut - see CAL_HOME_FILE).
  * All rules / the sequence live in cal_logic.c (host-tested); this is the
  * screen on top of it. */
 
-static lv_obj_t *dd_calcard, *dd_calch;
+#define CAL_CH 0              /* calibration channel: always CH1 */
+
+static lv_obj_t *dd_calcard, *dd_caltype, *lbl_calhome;
 static lv_obj_t *btn_cal2, *btn_cal1, *btn_calstop;
 static lv_obj_t *bdg_lo, *bdg_hi, *lbl_plo, *lbl_phi, *ta_clo, *ta_chi,
                 *lbl_ulo, *lbl_uhi, *btn_cap_lo, *btn_cap_hi;
@@ -2077,6 +2081,10 @@ static int cal_arm_key;       /* soft warning waiting for a second press     */
 static int cal_arm_ack, cal_arm_age;
 static int cal_verify;        /* ticks until the as-left reading is taken    */
 static int cal_miss, cal_wait;/* back-off while the card is silent           */
+static cal_home_t cal_home;   /* CH1's own type / zero / span                */
+static int cal_away;          /* CH1 is on another type for calibration      */
+static int cal_mem;           /* CAL_MEM_*: card keeps calibration per type? */
+static unsigned cal_types;    /* bitmap of the types calibrated on the card  */
 
 static int cal_io_rd(void *ctx, int fc, int addr, int n, uint16_t *out)
 {
@@ -2145,7 +2153,10 @@ static void cal_ui_update(void)
     int trim = cal.mode == CAL_TRIM;
 
     cal_set_en(dd_calcard, !run);
-    cal_set_en(dd_calch,   !run);
+    /* a card that stores calibration per CHANNEL would lose it when the
+     * type is changed: there the type is fixed here */
+    cal_set_en(dd_caltype, !run && cal.type >= 0 && cal_home.saved &&
+                           cal_mem != CAL_MEM_NO);
     /* while a session runs the other method is locked out; the running one
      * stays lit (its click does nothing) */
     cal_set_en(btn_cal2, can && cal.mode != CAL_TRIM);
@@ -2178,6 +2189,21 @@ static void cal_ui_update(void)
     cal_badge(bdg_hi, "2", cal.hi_done ? 2 : (run && cal.lo_done) ? 1 : 0);
 }
 
+/* "TC N and 50 mV": the other types one calibration of `type` covers
+ * (empty when none, or when the card does not share calibrations) */
+static void cal_also(int type, char *out, int n)
+{
+    int o[6];
+    int k = (cal_mem == CAL_MEM_NO) ? 0 : cal_group_others(type, o, 6);
+    int len = 0;
+    out[0] = 0;
+    if (k > 6) k = 6;
+    for (int i = 0; i < k && len < n - 1; i++)
+        len += snprintf(out + len, (size_t)(n - len), "%s%s",
+                        i == 0 ? "" : i == k - 1 ? " and " : ", ",
+                        mb_type_name((unsigned)o[i]));
+}
+
 /* title, calibrated chip, units and connection hint of the picked channel */
 static void cal_show_type(void)
 {
@@ -2206,11 +2232,48 @@ static void cal_show_type(void)
     lv_label_set_text(lbl_ulo, t ? t->ref_unit : "");
     lv_label_set_text(lbl_uhi, t ? t->ref_unit : "");
     if (t) {
-        snprintf(b, sizeof(b), "Connect to CH%d of card %d: %s.",
-                 cal.ch + 1, cal_card + 1, t->source);
-        lv_label_set_text(lbl_calhint, b);
+        char h[200], also[64];
+        cal_also(cal.type, also, sizeof(also));
+        snprintf(h, sizeof(h), "Connect to CH%d of card %d: %s.%s%s%s",
+                 cal.ch + 1, cal_card + 1, t->source,
+                 also[0] ? "\nThis calibration also covers " : "", also,
+                 also[0] ? "." : "");
+        lv_label_set_text(lbl_calhint, h);
     } else {
         lv_label_set_text(lbl_calhint, "");
+    }
+
+    /* what happens to CH1 itself */
+    if (cal_mem == CAL_MEM_NO && cal.type >= 0)
+        lv_label_set_text(lbl_calhome, "This card stores calibration per"
+            " channel: set the input type in Card configuration.");
+    else if (cal_away && cal_home.saved) {
+        snprintf(b, sizeof(b), "CH1 is normally %s. It is set back when you"
+                 " leave this page.", mb_type_name((unsigned)cal_home.type));
+        lv_label_set_text(lbl_calhome, b);
+    } else {
+        lv_label_set_text(lbl_calhome, "");
+    }
+}
+
+/* the type list, with a tick on every type the card holds a calibration for */
+static void cal_type_opts(void)
+{
+    char o[440];
+    int  n = 0;
+    o[0] = 0;
+    for (int t = 1; t <= CAL_TYPE_MAX && n < (int)sizeof(o) - 1; t++)
+        n += snprintf(o + n, sizeof(o) - (size_t)n, "%s%s%s",
+                      mb_type_name((unsigned)t),
+                      (cal_mem == CAL_MEM_YES && ((cal_types >> t) & 1u))
+                          ? "   " LV_SYMBOL_OK : "",
+                      t < CAL_TYPE_MAX ? "\n" : "");
+    lv_dropdown_set_options(dd_caltype, o);
+    if (cal.type >= 1) {
+        lv_dropdown_set_selected(dd_caltype, (uint32_t)(cal.type - 1));
+        lv_dropdown_set_text(dd_caltype, NULL);
+    } else {
+        lv_dropdown_set_text(dd_caltype, cal.type == 0 ? "Select" : "-");
     }
 }
 
@@ -2282,17 +2345,47 @@ static void cal_show_live(void)
     lv_label_set_text(lbl_calerr, b);
 }
 
-/* a card or channel was picked: read what it is from the card */
+/* put CH1 back on its own type, zero and span (leaving the page, changing
+ * card). On failure the file stays and the comm thread keeps trying. */
+static void cal_go_home(void)
+{
+    if (!cal_away || !cal_home.saved) return;
+    cal_res_t r = cal_home_restore(&cal_home, &cal_io);
+    if (r == CAL_R_OK) {
+        cal_away = 0;
+        remove(CAL_HOME_FILE);
+        comm_refresh_types(cal_card);
+        event_log("CAL", "Card %d CH1 set back to %s", cal_card + 1,
+                  mb_type_name((unsigned)cal_home.type));
+    } else {
+        char m[120];
+        event_log("CAL", "Card %d CH1 could NOT be set back to %s; it will"
+                  " be retried", cal_card + 1,
+                  mb_type_name((unsigned)cal_home.type));
+        snprintf(m, sizeof(m), "Card %d CH1 could not be set back to %s -"
+                 " it will be retried automatically", cal_card + 1,
+                 mb_type_name((unsigned)cal_home.type));
+        ui_toast(m, 1);
+    }
+}
+
+/* (re)read CH1 of the picked card: its type, calibrated flag and which
+ * types the card holds a calibration for */
 static void cal_pick(void)
 {
-    cal_card  = (int)lv_dropdown_get_selected(dd_calcard);
     cal_slave = g_cfg.slave_base + cal_card;
-    cal_res_t r = cal_sess_select(&cal, &cal_io,
-                                  (int)lv_dropdown_get_selected(dd_calch));
+    /* a calibration that was cut short earlier: put that channel back first */
+    if (!cal_away) comm_cal_recover();
+
+    cal_res_t r = cal_sess_select(&cal, &cal_io, CAL_CH);
     cal_arm_key = 0;
     cal_verify  = 0;
     cal_miss    = 0;
     cal_wait    = 0;
+    if (cal.type >= 0) {
+        if (!cal_home.saved) cal_home_save(&cal_home, &cal_io, CAL_CH);
+        cal_mem = cal_types_read(&cal_io, &cal_types);
+    }
 
     const cal_type_t *t = cal_type(cal.type);
     if (t) {
@@ -2302,23 +2395,24 @@ static void cal_pick(void)
         snprintf(b, sizeof(b), "%g", (double)t->def_hi);
         lv_textarea_set_text(ta_chi, b);
     }
+    cal_type_opts();
     cal_show_type();
 
-    char m[260];
+    char m[300];
     if (r == CAL_R_OK) {
         snprintf(m, sizeof(m),
                  "Choose a method.\n"
                  "2-point: apply a LOW and a HIGH reference.\n"
                  "1-point trim: apply one known reference; only the offset"
                  " is corrected.\n"
-                 "The result applies to every %s channel of card %d.",
-                 mb_type_name((unsigned)cal.type), cal_card + 1);
+                 "The result is used by every channel of card %d set to %s.",
+                 cal_card + 1, mb_type_name((unsigned)cal.type));
         cal_status(m, 0);
     } else if (r == CAL_E_OFF) {
-        snprintf(m, sizeof(m), "CH%d is switched off. Set its input type in"
-                 " Factory settings > Card configuration first, then"
-                 " calibrate.", cal.ch + 1);
-        cal_status(m, -1);
+        cal_status(cal_mem == CAL_MEM_NO
+            ? "CH1 is switched off. Set its input type in Factory settings >"
+              " Card configuration first, then calibrate."
+            : "CH1 is switched off. Pick the input type to calibrate.", -1);
 #ifndef RECORDER_SIM
     } else if (g_cfg.source != SRC_MODBUS) {
         cal_status("Demo mode: no input cards are connected. Calibration"
@@ -2333,10 +2427,65 @@ static void cal_pick(void)
     cal_show_live();
 }
 
-static void cal_pick_cb(lv_event_t *e)
+/* another card: its CH1 goes back into service first */
+static void cal_card_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    if (cal.mode == CAL_IDLE) cal_pick();
+    if (cal.mode != CAL_IDLE) return;
+    cal_go_home();                      /* still addressed to the old card */
+    cal_card = (int)lv_dropdown_get_selected(dd_calcard);
+    cal_home.saved = 0;
+    cal_away = 0;
+    cal_pick();
+}
+
+/* an input type was picked: put CH1 of the card on it */
+static void cal_type_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (cal.mode != CAL_IDLE) return;
+    int ty = (int)lv_dropdown_get_selected(dd_caltype) + 1;
+
+    if (cal.type < 0 || !cal_home.saved) { cal_pick(); return; }
+    if (ty == cal.type) { cal_type_opts(); return; }      /* already there */
+
+    char m[200];
+    cal_res_t r;
+    if (ty == cal_home.type) {
+        /* back to its own type: its own zero / span come back with it */
+        r = cal_home_restore(&cal_home, &cal_io);
+        if (r == CAL_R_OK) {
+            cal_away = 0;
+            remove(CAL_HOME_FILE);
+            event_log("CAL", "Card %d CH1 set back to %s", cal_card + 1,
+                      mb_type_name((unsigned)ty));
+        }
+    } else {
+        /* note CH1's own configuration on disk BEFORE touching the card */
+        if (cal_home_store(CAL_HOME_FILE, cal_card, &cal_home) != 0) {
+            cal_status("The recorder could not save CH1's own settings, so"
+                       " the input type was not changed.", -1);
+            cal_type_opts();
+            return;
+        }
+        r = cal_type_set(&cal_io, CAL_CH, ty);
+        if (r == CAL_R_OK) {
+            cal_away = 1;
+            event_log("CAL", "Card %d CH1 put on %s for calibration (its own"
+                      " type: %s)", cal_card + 1, mb_type_name((unsigned)ty),
+                      mb_type_name((unsigned)cal_home.type));
+        }
+        /* on a failure the file is left alone: cal_pick() below puts the
+         * channel back from it if the card did change after all */
+    }
+    comm_refresh_types(cal_card);
+    cal_pick();
+    if (r != CAL_R_OK) {
+        snprintf(m, sizeof(m), "Card %d did not accept the input type %s."
+                 " Check the Card link and pick it again.", cal_card + 1,
+                 mb_type_name((unsigned)ty));
+        cal_status(m, -1);
+    }
 }
 
 static void cal_start_cb(lv_event_t *e)
@@ -2399,7 +2548,7 @@ static void cal_capture_cb(lv_event_t *e)
     cal_res_t r = cal_sess_capture(&cal, &cal_io, hi,
                     lv_textarea_get_text(hi ? ta_chi : ta_clo), ack);
 
-    char m[260], a[24], c[24];
+    char m[260], a[24], c[64];
     const char *pt = was_trim ? "trim" : hi ? "HIGH" : "LOW";
 
     if (r == CAL_W_UNSTABLE || r == CAL_W_REVERSED) {
@@ -2442,11 +2591,16 @@ static void cal_capture_cb(lv_event_t *e)
                        " press Capture HIGH when the reading shows Stable.", 1);
         break;
     case CAL_R_DONE:
-        event_log("CAL", "Calibration stored; card %d CH%d %s; %s; applies to"
-                  " all %s channels of the card", cal_card + 1, cal.ch + 1,
-                  mb_type_name((unsigned)cal.type),
+        /* which types does the card hold now? (ticks in the type list) */
+        cal_mem = cal_types_read(&cal_io, &cal_types);
+        cal_type_opts();
+        cal_also(cal.type, c, sizeof(c));
+        event_log("CAL", "Calibration stored; card %d CH%d %s; %s; used by"
+                  " every channel of the card set to %s%s%s", cal_card + 1,
+                  cal.ch + 1, mb_type_name((unsigned)cal.type),
                   was_trim ? "1-point trim" : "2-point",
-                  mb_type_name((unsigned)cal.type));
+                  mb_type_name((unsigned)cal.type),
+                  c[0] ? "; also covers " : "", c);
         cal_status("Stored on the card. Keep the reference connected -"
                    " checking the corrected reading...", 1);
         cal_verify = 6;                       /* about 3 s */
@@ -2518,7 +2672,7 @@ static void cal_poll(void)
     /* as-left: the reading a few seconds after the card stored the result */
     if (cal_verify > 0 && --cal_verify == 0) {
         const cal_type_t *t = cal_type(cal.type);
-        char now[24], was[24], ref[24], m[280];
+        char now[24], was[24], ref[24], also[64], m[360];
         if (!t || !cal_sess_signal_ok(&cal)) {
             cal_status("Calibration stored on the card. (The reading could"
                        " not be checked - apply a reference to verify.)", 1);
@@ -2531,14 +2685,16 @@ static void cal_poll(void)
                   " as-found %s %s", cal_card + 1, cal.ch + 1,
                   mb_type_name((unsigned)cal.type), now, t->read_log,
                   ref, t->ref_log, was, t->read_log);
+        cal_also(cal.type, also, sizeof(also));
         snprintf(m, sizeof(m),
                  "Calibration complete.\n"
                  "With the %s %s reference applied, CH%d now reads %s %s"
                  " (before: %s %s).\n"
-                 "It applies to every %s channel of card %d.",
+                 "Every channel of card %d set to %s uses it.%s%s%s",
                  ref, t->ref_unit, cal.ch + 1, now, t->read_unit,
-                 was, t->read_unit, mb_type_name((unsigned)cal.type),
-                 cal_card + 1);
+                 was, t->read_unit, cal_card + 1,
+                 mb_type_name((unsigned)cal.type),
+                 also[0] ? " Also covers " : "", also, also[0] ? "." : "");
         cal_status(m, 1);
     }
 }
@@ -2574,7 +2730,8 @@ static lv_obj_t *cal_lbl(int x, int y, const char *txt)
     return l;
 }
 
-static lv_obj_t *cal_dd(int x, int y, int w, const char *opts)
+static lv_obj_t *cal_dd(int x, int y, int w, const char *opts,
+                        lv_event_cb_t cb)
 {
     lv_obj_t *dd = lv_dropdown_create(panel);
     lv_dropdown_set_options(dd, opts);
@@ -2588,7 +2745,7 @@ static lv_obj_t *cal_dd(int x, int y, int w, const char *opts)
     lv_obj_set_style_bg_color(l, COL_PANEL, 0);
     lv_obj_set_style_text_color(l, COL_TEXT, 0);
     lv_obj_set_style_max_height(l, 220, 0);
-    lv_obj_add_event_cb(dd, cal_pick_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(dd, cb, LV_EVENT_VALUE_CHANGED, NULL);
     return dd;
 }
 
@@ -2651,6 +2808,8 @@ static void cal_page_delete_cb(lv_event_t *e)
         event_log("CAL", "Calibration page left; card %d CH%d; session"
                   " cancelled; card unchanged", cal_card + 1, cal.ch + 1);
     }
+    cal_go_home();            /* CH1 back on its own type, zero and span */
+    comm_cal_hold(0);         /* if that failed, the comm thread retries */
 }
 
 static void build_cal_form(void)
@@ -2669,10 +2828,9 @@ static void build_cal_form(void)
 
     /* ---- left: what to calibrate and the steps ---- */
     cal_lbl(0, 12, "Card");
-    dd_calcard = cal_dd(44, 0, 70, cards_opt);
-    cal_lbl(128, 12, "Channel");
-    dd_calch = cal_dd(194, 0, 100,
-                      "CH1\nCH2\nCH3\nCH4\nCH5\nCH6\nCH7\nCH8");
+    dd_calcard = cal_dd(44, 0, 70, cards_opt, cal_card_cb);
+    cal_lbl(128, 12, "Input type");
+    dd_caltype = cal_dd(208, 0, 164, "-", cal_type_cb);
 
     btn_cal2 = cal_btn(0, 54, 182, "2-point calibration", cal_start_cb, CAL_TWO);
     btn_cal1 = cal_btn(190, 54, 182, "1-point trim", cal_start_cb, CAL_TRIM);
@@ -2696,8 +2854,13 @@ static void build_cal_form(void)
     lv_obj_set_width(lbl_calhint, 372);
     lv_label_set_long_mode(lbl_calhint, LV_LABEL_LONG_WRAP);
 
-    btn_calstop = cal_btn(0, 262, 182, LV_SYMBOL_CLOSE "  Cancel calibration",
+    btn_calstop = cal_btn(0, 266, 182, LV_SYMBOL_CLOSE "  Cancel calibration",
                           cal_stop_cb, 0);
+
+    lbl_calhome = cal_lbl(190, 268, "");
+    lv_obj_set_style_text_font(lbl_calhome, &font_units_12, 0);
+    lv_obj_set_width(lbl_calhome, 190);
+    lv_label_set_long_mode(lbl_calhome, LV_LABEL_LONG_WRAP);
 
     /* ---- right: live reading and guidance ---- */
     lv_obj_t *vbox = cal_box(392, 0, 368, 150);
@@ -2738,6 +2901,12 @@ static void build_cal_form(void)
     lv_label_set_long_mode(lbl_calstat, LV_LABEL_LONG_WRAP);
 
     cal_page = 1;
+    cal_card = 0;
+    cal_home.saved = 0;
+    cal_away = 0;
+    cal_mem = CAL_MEM_UNKNOWN;
+    cal_types = 0;
+    comm_cal_hold(1);         /* this page looks after CH1's own settings */
     cal_pick();
 }
 
@@ -4293,10 +4462,17 @@ void scr_menu_debug(const char *cmd)
     }
     if (!cal_page) return;
 
-    if (sscanf(cmd, "ch %d", &n) == 1) {
-        lv_dropdown_set_selected(dd_calch, (uint32_t)(n - 1));
-        cal_pick();
+    if (sscanf(cmd, "ty %d", &n) == 1) {            /* pick input type n */
+        lv_dropdown_set_selected(dd_caltype, (uint32_t)(n - 1));
+        lv_obj_send_event(dd_caltype, LV_EVENT_VALUE_CHANGED, NULL);
     }
+    else if (sscanf(cmd, "card %d", &n) == 1) {
+        lv_dropdown_set_selected(dd_calcard, (uint32_t)(n - 1));
+        lv_obj_send_event(dd_calcard, LV_EVENT_VALUE_CHANGED, NULL);
+    }
+    else if (!strcmp(cmd, "list"))   lv_dropdown_open(dd_caltype);
+    else if (!strcmp(cmd, "unlist")) lv_dropdown_close(dd_caltype);
+    else if (sscanf(cmd, "bitmap %d", &n) == 1) card_sim_set_bitmap(n);
     else if (!strcmp(cmd, "start2")) lv_obj_send_event(btn_cal2, LV_EVENT_CLICKED, NULL);
     else if (!strcmp(cmd, "start1")) lv_obj_send_event(btn_cal1, LV_EVENT_CLICKED, NULL);
     else if (!strcmp(cmd, "lo"))     lv_obj_send_event(btn_cap_lo, LV_EVENT_CLICKED, NULL);

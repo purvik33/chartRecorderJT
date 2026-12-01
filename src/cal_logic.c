@@ -1,6 +1,7 @@
 /* cal_logic.c - see cal_logic.h */
 #include "cal_logic.h"
 #include "comm.h"      /* card register numbers */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -270,4 +271,142 @@ cal_res_t cal_sess_capture(cal_sess_t *s, const cal_io_t *io, int hi,
         s->cal_valid = v ? 1 : 0;
     if (s->cal_valid != 1) return CAL_E_NOTSTORED;
     return CAL_R_DONE;
+}
+
+/* ---- one channel, every input type -------------------------------------- */
+
+/* same table as the card firmware (iUAI_8CH channel_cal.c: cal_group) */
+int cal_group(int type)
+{
+    switch (type) {
+    case 18: case 19:          return 1;    /* volts                 */
+    case 12: case 13:          return 2;    /* mA                    */
+    case 1:  case 2:  case 16: return 3;    /* TC E, TC J, 100 mV    */
+    case 3:  case 8:  case 15: return 4;    /* TC K, TC N, 50 mV     */
+    case 4:  case 6:  case 7:  return 5;    /* TC T, TC R, TC S      */
+    case 5:                    return 6;    /* TC B                  */
+    case 17:                   return 7;    /* 250 mV                */
+    case 9:  case 11:          return 8;    /* Pt-100, Ni-120        */
+    case 10:                   return 9;    /* Cu-53                 */
+    case 14:                   return 10;   /* ohms                  */
+    default:                   return 0;
+    }
+}
+
+int cal_group_others(int type, int *out, int max)
+{
+    int g = cal_group(type), n = 0;
+    if (!g) return 0;
+    for (int t = 1; t <= CAL_TYPE_MAX; t++)
+        if (t != type && cal_group(t) == g) {
+            if (out && n < max) out[n] = t;
+            n++;
+        }
+    return n;
+}
+
+int cal_types_read(const cal_io_t *io, unsigned *bitmap)
+{
+    uint16_t b[2], ty[8], va[8];
+    unsigned map = 0;
+    int have = (io->rd(io->ctx, 4, IR_CAL_TYPES, 2, b) == 0);
+    if (have) map = ((unsigned)b[1] << 16) | b[0];
+    map &= 0x000FFFFEu;                       /* types 1..19 only */
+    if (bitmap) *bitmap = have ? map : 0;
+
+    if (io->rd(io->ctx, 3, REG_TYPE, 8, ty) != 0 ||
+        io->rd(io->ctx, 3, REG_CAL_VALID, 8, va) != 0)
+        return CAL_MEM_NO;                    /* cannot tell: stay safe */
+    int any_valid = 0;
+    for (int c = 0; c < 8; c++) {
+        if (ty[c] < 1 || ty[c] > CAL_TYPE_MAX || !va[c]) continue;
+        any_valid = 1;
+        if (!have || !((map >> ty[c]) & 1u)) return CAL_MEM_NO;
+    }
+    if (!have) return any_valid ? CAL_MEM_NO : CAL_MEM_UNKNOWN;
+    return map ? CAL_MEM_YES : CAL_MEM_UNKNOWN;
+}
+
+cal_res_t cal_home_save(cal_home_t *h, const cal_io_t *io, int ch)
+{
+    uint16_t t, z, s;
+    h->saved = 0;
+    if (ch < 0 || ch > 7) return CAL_E_STATE;
+    if (io->rd(io->ctx, 3, REG_TYPE + ch, 1, &t) != 0 ||
+        io->rd(io->ctx, 3, REG_USER_ZERO + ch, 1, &z) != 0 ||
+        io->rd(io->ctx, 3, REG_USER_SPAN + ch, 1, &s) != 0)
+        return CAL_E_CARD;
+    h->ch   = ch;
+    h->type = (t <= CAL_TYPE_MAX) ? (int)t : 0;
+    h->zero = z;
+    h->span = s;
+    h->saved = 1;
+    return CAL_R_OK;
+}
+
+cal_res_t cal_type_set(const cal_io_t *io, int ch, int type)
+{
+    uint16_t v;
+    if (ch < 0 || ch > 7 || type < 1 || type > CAL_TYPE_MAX) return CAL_E_STATE;
+    if (io->wr(io->ctx, REG_TYPE + ch, (uint16_t)type) != 0) return CAL_E_WRITE;
+    if (io->rd(io->ctx, 3, REG_TYPE + ch, 1, &v) != 0) return CAL_E_CARD;
+    return v == (uint16_t)type ? CAL_R_OK : CAL_E_NOTSTORED;
+}
+
+cal_res_t cal_home_restore(const cal_home_t *h, const cal_io_t *io)
+{
+    uint16_t t, z, s;
+    if (!h->saved || h->ch < 0 || h->ch > 7) return CAL_E_STATE;
+    if (io->rd(io->ctx, 3, REG_TYPE + h->ch, 1, &t) != 0) return CAL_E_CARD;
+    if (t != (uint16_t)h->type &&
+        io->wr(io->ctx, REG_TYPE + h->ch, (uint16_t)h->type) != 0)
+        return CAL_E_WRITE;
+    /* the card reloaded the type's default zero / span when the type was
+     * changed: put the channel's own values back (only if they differ, so a
+     * channel that never left is not written at all) */
+    if (io->rd(io->ctx, 3, REG_USER_ZERO + h->ch, 1, &z) != 0 ||
+        io->rd(io->ctx, 3, REG_USER_SPAN + h->ch, 1, &s) != 0)
+        return CAL_E_CARD;
+    if (z != h->zero && io->wr(io->ctx, REG_USER_ZERO + h->ch, h->zero) != 0)
+        return CAL_E_WRITE;
+    if (s != h->span && io->wr(io->ctx, REG_USER_SPAN + h->ch, h->span) != 0)
+        return CAL_E_WRITE;
+
+    if (io->rd(io->ctx, 3, REG_TYPE + h->ch, 1, &t) != 0 ||
+        io->rd(io->ctx, 3, REG_USER_ZERO + h->ch, 1, &z) != 0 ||
+        io->rd(io->ctx, 3, REG_USER_SPAN + h->ch, 1, &s) != 0)
+        return CAL_E_CARD;
+    return (t == (uint16_t)h->type && z == h->zero && s == h->span)
+           ? CAL_R_OK : CAL_E_NOTSTORED;
+}
+
+int cal_home_store(const char *path, int card, const cal_home_t *h)
+{
+    if (!h->saved) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    int ok = fprintf(f, "%d %d %d %u %u\n", card, h->ch, h->type,
+                     (unsigned)h->zero, (unsigned)h->span) > 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+int cal_home_load(const char *path, int *card, cal_home_t *h)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int c, ch, ty;
+    unsigned z, s;
+    int n = fscanf(f, "%d %d %d %u %u", &c, &ch, &ty, &z, &s);
+    fclose(f);
+    if (n != 5 || c < 0 || c > 31 || ch < 0 || ch > 7 ||
+        ty < 0 || ty > CAL_TYPE_MAX || z > 0xFFFF || s > 0xFFFF)
+        return -1;
+    if (card) *card = c;
+    h->saved = 1;
+    h->ch    = ch;
+    h->type  = ty;
+    h->zero  = (uint16_t)z;
+    h->span  = (uint16_t)s;
+    return 0;
 }

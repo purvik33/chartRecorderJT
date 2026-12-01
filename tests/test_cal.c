@@ -399,6 +399,202 @@ static void test_bus_faults(void)
     CHECK(NEAR(card_sim_reading(0, 0), 150.0, 0.2));
 }
 
+/* ---- one channel (CH1), every input type: the factory procedure ---- */
+static void test_groups(void)
+{
+    int o[8];
+    CHECK(cal_group(0) == 0 && cal_group(20) == 0 && cal_group(-3) == 0);
+    for (int t = 1; t <= CAL_TYPE_MAX; t++) CHECK(cal_group(t) >= 1);
+    CHECK(cal_group(18) == cal_group(19));                 /* volts          */
+    CHECK(cal_group(12) == cal_group(13));                 /* mA             */
+    CHECK(cal_group(3) == cal_group(8) && cal_group(3) == cal_group(15));
+    CHECK(cal_group(1) == cal_group(2) && cal_group(1) == cal_group(16));
+    CHECK(cal_group(4) == cal_group(6) && cal_group(4) == cal_group(7));
+    CHECK(cal_group(9) == cal_group(11));                  /* Pt-100, Ni-120 */
+    CHECK(cal_group(5) != cal_group(3) && cal_group(10) != cal_group(9));
+    CHECK(cal_group(17) != cal_group(16) && cal_group(14) != cal_group(9));
+
+    CHECK(cal_group_others(3, o, 8) == 2 && o[0] == 8 && o[1] == 15);
+    CHECK(cal_group_others(19, o, 8) == 1 && o[0] == 18);
+    CHECK(cal_group_others(5, o, 8) == 0);                 /* TC B: its own  */
+    CHECK(cal_group_others(0, o, 8) == 0);
+    CHECK(cal_group_others(4, NULL, 0) == 2);              /* count only     */
+    /* ten groups in all = ten calibrations cover the nineteen types */
+    int seen = 0;
+    for (int t = 1; t <= CAL_TYPE_MAX; t++) seen |= 1 << cal_group(t);
+    CHECK(seen == 0x7FE);
+}
+
+/* calibrate `type` on CH1 through the real sequence */
+static void cal_on_ch1(int type)
+{
+    cal_sess_t s;
+    const cal_type_t *t = cal_type(type);
+    char lo[16], hi[16];
+    snprintf(lo, sizeof(lo), "%g", (double)t->def_lo);
+    snprintf(hi, sizeof(hi), "%g", (double)t->def_hi);
+    CHECK(cal_type_set(&io, 0, type) == CAL_R_OK);
+    CHECK(cal_sess_select(&s, &io, 0) == CAL_R_OK && s.type == type);
+    CHECK(cal_sess_start(&s, &io, CAL_TWO) == CAL_R_OK);
+    card_sim_set_input(0, 0, t->def_lo); settle(&s);
+    CHECK(cal_sess_capture(&s, &io, 0, lo, 0) == CAL_R_POINT);
+    card_sim_set_input(0, 0, t->def_hi); settle(&s);
+    CHECK(cal_sess_capture(&s, &io, 1, hi, 0) == CAL_R_DONE);
+}
+
+static void test_ch1_all_types(void)
+{
+    cal_home_t home;
+    unsigned map;
+    uint16_t v;
+    fresh();
+
+    /* CH1 in service: Pt-100 with its own zero / span */
+    CHECK(cal_home_save(&home, &io, 0) == CAL_R_OK);
+    CHECK(home.saved && home.ch == 0 && home.type == 9);
+    CHECK(home.zero == 100 && home.span == 5000);
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_UNKNOWN && map == 0);
+
+    /* nothing changed yet: "restore" must not write anything */
+    n_wr = 0;
+    CHECK(cal_home_restore(&home, &io) == CAL_R_OK && n_wr == 0);
+
+    /* one calibration per group, all on CH1 */
+    static const int one_per_group[] = { 19, 13, 1, 3, 4, 5, 17, 9, 10, 14 };
+    for (unsigned i = 0; i < sizeof(one_per_group) / sizeof(int); i++)
+        cal_on_ch1(one_per_group[i]);
+
+    /* every one of the nineteen types is now calibrated on the card */
+    for (int t = 1; t <= CAL_TYPE_MAX; t++) CHECK(card_sim_cal_valid(0, t) == 1);
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_YES && map == 0x000FFFFEu);
+
+    /* the channel was left on the last type with the card's default range */
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 14);
+    CHECK(card_sim_read(0, 3, REG_USER_SPAN, 1, &v) == 0 && v != 5000);
+
+    /* back into service: type AND its own zero / span */
+    CHECK(cal_home_restore(&home, &io) == CAL_R_OK);
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 9);
+    CHECK(card_sim_read(0, 3, REG_USER_ZERO, 1, &v) == 0 && v == 100);
+    CHECK(card_sim_read(0, 3, REG_USER_SPAN, 1, &v) == 0 && v == 5000);
+    CHECK(card_sim_read(0, 3, REG_CAL_VALID, 1, &v) == 0 && v == 1);
+
+    /* another channel put on a type calibrated on CH1 is calibrated at once */
+    card_sim_set_type(0, 6, 19);
+    CHECK(card_sim_read(0, 3, REG_CAL_VALID + 6, 1, &v) == 0 && v == 1);
+    card_sim_set_input(0, 6, 5.0f);
+    CHECK(NEAR(card_sim_reading(0, 6), 5.0, 0.02));
+    /* other channels' types were never touched */
+    CHECK(card_sim_read(0, 3, REG_TYPE + 2, 1, &v) == 0 && v == 13);
+    CHECK(card_sim_read(0, 3, REG_USER_SPAN + 2, 1, &v) == 0 && v == 5002);
+}
+
+static void test_group_shared(void)
+{
+    unsigned map;
+    fresh();
+    cal_on_ch1(3);                                         /* TC K            */
+    CHECK(card_sim_cal_valid(0, 8) && card_sim_cal_valid(0, 15));   /* N, 50 mV */
+    CHECK(!card_sim_cal_valid(0, 1) && !card_sim_cal_valid(0, 5));
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_YES);
+    CHECK(map == ((1u << 3) | (1u << 8) | (1u << 15)));
+}
+
+static void test_type_set_faults(void)
+{
+    cal_home_t home;
+    uint16_t v;
+    fresh();
+    CHECK(cal_type_set(&io, 0, 0) == CAL_E_STATE);         /* off is not a type */
+    CHECK(cal_type_set(&io, 0, 20) == CAL_E_STATE);
+    CHECK(cal_type_set(&io, 8, 3) == CAL_E_STATE);
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 9);
+
+    fail_wr = 1;
+    CHECK(cal_type_set(&io, 0, 3) == CAL_E_WRITE);
+    fail_wr = 0;
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 9);   /* unchanged */
+
+    fail_rd = 1;
+    CHECK(cal_home_save(&home, &io, 0) == CAL_E_CARD && !home.saved);
+    fail_rd = 0;
+    CHECK(cal_home_restore(&home, &io) == CAL_E_STATE);    /* nothing saved   */
+
+    CHECK(cal_home_save(&home, &io, 0) == CAL_R_OK);
+    CHECK(cal_type_set(&io, 0, 19) == CAL_R_OK);
+    fail_wr = 1;
+    CHECK(cal_home_restore(&home, &io) == CAL_E_WRITE);    /* reported, not hidden */
+    fail_wr = 0;
+    fail_rd = 1;
+    CHECK(cal_home_restore(&home, &io) == CAL_E_CARD);
+    fail_rd = 0;
+    CHECK(cal_home_restore(&home, &io) == CAL_R_OK);       /* retry succeeds  */
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 9);
+    CHECK(card_sim_read(0, 3, REG_USER_SPAN, 1, &v) == 0 && v == 5000);
+
+    /* a channel that was switched off goes back to off */
+    card_sim_set_type(0, 0, 0);
+    CHECK(cal_home_save(&home, &io, 0) == CAL_R_OK && home.type == 0);
+    CHECK(cal_type_set(&io, 0, 13) == CAL_R_OK);
+    CHECK(cal_home_restore(&home, &io) == CAL_R_OK);
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 0);
+}
+
+/* older firmware: calibration per channel, no calibrated-types bitmap */
+static void test_old_card(void)
+{
+    unsigned map = 99;
+    fresh();
+    card_sim_set_bitmap(0);
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_UNKNOWN && map == 0);
+    cal_on_ch1(9);                       /* CH1 calibrated, bitmap still empty */
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_NO);
+    card_sim_set_bitmap(1);
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_YES);
+    fail_rd = 1;
+    CHECK(cal_types_read(&io, &map) == CAL_MEM_NO && map == 0);   /* stay safe */
+    fail_rd = 0;
+}
+
+static void test_home_file(void)
+{
+    const char *f = "build/tests/cal_home_test.tmp";
+    cal_home_t h = { 1, 0, 9, 100, 65535 }, r;
+    int card = -1;
+    remove(f);
+    memset(&r, 0, sizeof(r));
+    CHECK(cal_home_load(f, &card, &r) != 0);               /* no file         */
+    CHECK(cal_home_store(f, 3, &h) == 0);
+    CHECK(cal_home_load(f, &card, &r) == 0);
+    CHECK(card == 3 && r.saved && r.ch == 0 && r.type == 9);
+    CHECK(r.zero == 100 && r.span == 65535);
+    h.saved = 0;
+    CHECK(cal_home_store(f, 3, &h) != 0);                  /* nothing to keep */
+
+    FILE *fp = fopen(f, "w");                              /* damaged file    */
+    if (fp) { fputs("3 0 77 1 2\n", fp); fclose(fp); }
+    CHECK(cal_home_load(f, &card, &r) != 0);
+    fp = fopen(f, "w");
+    if (fp) { fputs("garbage\n", fp); fclose(fp); }
+    CHECK(cal_home_load(f, &card, &r) != 0);
+    remove(f);
+
+    /* power cut in the middle: the file alone puts the channel back */
+    fresh();
+    cal_home_t home, back;
+    uint16_t v;
+    CHECK(cal_home_save(&home, &io, 0) == CAL_R_OK);
+    CHECK(cal_home_store(f, 0, &home) == 0);
+    CHECK(cal_type_set(&io, 0, 19) == CAL_R_OK);
+    memset(&home, 0, sizeof(home));                        /* "restart"       */
+    CHECK(cal_home_load(f, &card, &back) == 0 && card == 0);
+    CHECK(cal_home_restore(&back, &io) == CAL_R_OK);
+    CHECK(card_sim_read(0, 3, REG_TYPE, 1, &v) == 0 && v == 9);
+    CHECK(card_sim_read(0, 3, REG_USER_ZERO, 1, &v) == 0 && v == 100);
+    CHECK(card_sim_read(0, 3, REG_USER_SPAN, 1, &v) == 0 && v == 5000);
+    remove(f);
+}
+
 int main(void)
 {
     test_tables();
@@ -410,6 +606,12 @@ int main(void)
     test_refusals();
     test_no_false_complete();
     test_bus_faults();
+    test_groups();
+    test_ch1_all_types();
+    test_group_shared();
+    test_type_set_faults();
+    test_old_card();
+    test_home_file();
     printf("\n%d checks passed, %d failed\n", n_ok, n_fail);
     return n_fail ? 1 : 0;
 }

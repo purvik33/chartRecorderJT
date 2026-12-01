@@ -21,6 +21,17 @@ int  mb_service_write(int slave, int addr, uint16_t val);   /* FC06 */
  * per-channel sensor names shown in the UI */
 void comm_refresh_types(int card);
 
+/* Calibration puts CH1 of a card on another input type for a while; its own
+ * (service) type, zero and span are kept in this file meanwhile. If the
+ * recorder is switched off in the middle, the comm thread puts the channel
+ * back as soon as the card answers again. comm_cal_hold(1) while the
+ * calibration page owns the file; comm_cal_recover() returns 1 when a
+ * channel was put back, 0 when there was nothing to do, -1 when it failed
+ * (it is tried again later). */
+#define CAL_HOME_FILE "cal_home.tmp"
+void comm_cal_hold(int on);
+int  comm_cal_recover(void);
+
 /* Change the baud rate of the whole Card link in one action:
  * program every fitted card (HR201 + save key) at the current baud,
  * then reopen the recorder's own port at the new rate and verify each
@@ -51,6 +62,7 @@ const char *mb_type_name(unsigned code);
 /* card input registers (FC04) used by the calibration page */
 #define IR_CAL_RAW     9    /* 2 regs: full 32-bit ADC code of the cal channel */
 #define IR_STATUS      16   /* per channel status flags */
+#define IR_CAL_TYPES   24   /* 2 regs: bitmap of calibrated input types (lo, hi) */
 #define IR_PV_FLOAT    50   /* 2 regs per channel: reading as float, hi word first */
 #define CARD_ST_OPEN   0x0002
 #define CARD_ST_OVER   0x0004
