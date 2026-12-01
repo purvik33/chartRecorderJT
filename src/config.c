@@ -7,9 +7,15 @@
 #include <pthread.h>
 #ifndef _WIN32
 #include <sys/stat.h>   /* chmod() - POSIX only */
+#include <fcntl.h>
+#include <unistd.h>
+#else
+#include <io.h>
 #endif
+#include "events.h"
 
 #define INI_PATH "recorder.ini"
+#define INI_TMP  "recorder.ini.tmp"
 
 app_cfg_t g_cfg;
 
@@ -89,16 +95,21 @@ void config_load(void)
     FILE *f = fopen(INI_PATH, "r");
     if (!f) return;
 
-    char line[128];
+    char line[256];
     int ch = -1;
     while (fgets(line, sizeof(line), f)) {
-        char key[32], val[64];
+        char key[32], val[160];
+        if (!strchr(line, '\n') && !feof(f)) {
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n') { }
+            continue;
+        }
         if (line[0] == '[') {
             ch = -1;
             if (sscanf(line, "[ch%d]", &ch) == 1) ch -= 1;
             continue;
         }
-        if (sscanf(line, "%31[^=]=%63[^\n]", key, val) != 2) continue;
+        if (sscanf(line, "%31[^=]=%159[^\r\n]", key, val) != 2) continue;
 
         if (ch >= 0 && ch < CH_TOTAL) {
             channel_t *c = &g_ch[ch];
@@ -237,14 +248,32 @@ void config_load(void)
     }
 }
 
-void config_save(void)
+int config_save(void)
 {
     /* one writer at a time - two concurrent savers would interleave
      * fprintf output and corrupt recorder.ini */
     pthread_mutex_lock(&cfg_mtx);
 
-    FILE *f = fopen(INI_PATH, "w");
-    if (!f) { pthread_mutex_unlock(&cfg_mtx); return; }
+    /* channel setup is shared with the comm/UI threads: copy it under the
+     * data lock first, so no file I/O ever happens while holding that lock */
+    static channel_t chs[CH_TOTAL];
+    data_lock();
+    memcpy(chs, g_ch, sizeof(chs));
+    data_unlock();
+
+#ifndef _WIN32
+    /* created owner-only: it holds Wi-Fi password, PINs and the OTA token */
+    int fd = open(INI_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f && fd >= 0) close(fd);
+#else
+    FILE *f = fopen(INI_TMP, "w");
+#endif
+    if (!f) {
+        pthread_mutex_unlock(&cfg_mtx);
+        event_log("SYSTEM", "STORAGE FAULT: settings could not be saved");
+        return -1;
+    }
 
     fprintf(f, "[comm]\n");
     fprintf(f, "source=%d\n",     g_cfg.source);
@@ -322,11 +351,8 @@ void config_save(void)
     for (int i = 0; i < 40; i++)
         fprintf(f, "ch_color%d=%d\n", i, g_cfg.ch_color[i]);
 
-    /* g_ch[] is shared with the comm/UI threads - read it under the
-     * data lock so a concurrent update can't be captured mid-write */
-    data_lock();
     for (int i = 0; i < CH_TOTAL; i++) {
-        channel_t *c = &g_ch[i];
+        channel_t *c = &chs[i];
         fprintf(f, "\n[ch%d]\n", i + 1);
         fprintf(f, "tag=%s\nunit=%s\nlo=%g\nhi=%g\nalm_hi=%g\nalm_lo=%g\n",
                 c->tag, c->unit, (double)c->lo, (double)c->hi,
@@ -335,15 +361,33 @@ void config_save(void)
                 c->lin, (double)c->cnt_lo, (double)c->cnt_hi, c->decimals,
                 (double)c->offset);
     }
-    data_unlock();
 
-    fclose(f);
-
-    /* recorder.ini holds wifi_pass, PINs and the OTA token - keep it
-     * readable by the owner only (POSIX; no-op on the Windows sim) */
+    int bad = fflush(f) != 0 || ferror(f);
 #ifndef _WIN32
-    chmod(INI_PATH, 0600);
+    if (fsync(fileno(f)) != 0) bad = 1;
+#else
+    _commit(_fileno(f));
 #endif
+    if (fclose(f) != 0) bad = 1;
 
+    if (!bad) {
+#ifdef _WIN32
+        remove(INI_PATH);                /* Windows rename does not replace */
+#endif
+        if (rename(INI_TMP, INI_PATH) != 0) bad = 1;
+    }
+#ifndef _WIN32
+    if (!bad) {                          /* make the rename itself durable */
+        int d = open(".", O_RDONLY | O_DIRECTORY);
+        if (d >= 0) { fsync(d); close(d); }
+        chmod(INI_PATH, 0600);
+    }
+#endif
+    if (bad) remove(INI_TMP);
     pthread_mutex_unlock(&cfg_mtx);
+    if (bad) {
+        event_log("SYSTEM", "STORAGE FAULT: settings could not be saved");
+        return -1;
+    }
+    return 0;
 }

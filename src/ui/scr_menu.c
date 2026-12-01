@@ -1284,7 +1284,7 @@ static void diag_fill(int animate)
     if (n == 0) {
         lv_label_set_text(lbl_diagwhen, "Not run yet");
     } else {
-        struct tm tm = *localtime(&when);
+        struct tm tm = loc_tm(when);
         lv_label_set_text_fmt(lbl_diagwhen, "Last run %02d:%02d:%02d",
                               tm.tm_hour, tm.tm_min, tm.tm_sec);
     }
@@ -1647,8 +1647,8 @@ static lv_obj_t *btn_t0, *btn_t1;
 
 static void exp_fields_update(void)
 {
-    struct tm a = *localtime(&exp_t0);
-    struct tm b = *localtime(&exp_t1);
+    struct tm a = loc_tm(exp_t0);
+    struct tm b = loc_tm(exp_t1);
     lv_label_set_text_fmt(lv_obj_get_child(btn_t0, 0),
         "%04d-%02d-%02d   %02d:%02d",
         a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min);
@@ -1673,7 +1673,7 @@ static void quick_today_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
     exp_t0 = mktime(&tm);
     exp_t1 = now;
@@ -1753,7 +1753,7 @@ static void pk_open(int target)
 
     pk_target = target;
     time_t cur = target == 0 ? exp_t0 : exp_t1;
-    struct tm tm = *localtime(&cur);
+    struct tm tm = loc_tm(cur);
 
     pk_ov = lv_obj_create(lv_layer_top());
     lv_obj_set_size(pk_ov, LV_PCT(100), LV_PCT(100));
@@ -1903,7 +1903,7 @@ static void export_verify_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     char msg[128], date[11];
-    struct tm b = *localtime(&exp_t1);
+    struct tm b = loc_tm(exp_t1);
     snprintf(date, sizeof(date), "%04d-%02d-%02d",
              b.tm_year + 1900, b.tm_mon + 1, b.tm_mday);
     int rc = event_audit_verify(date, msg, sizeof(msg));
@@ -3441,11 +3441,11 @@ static int ev_day_off, ev_reload;
 static void fill_events(void)
 {
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
     tm.tm_isdst = -1;
     time_t ds = mktime(&tm) - (time_t)ev_day_off * 86400;
-    struct tm dt = *localtime(&ds);
+    struct tm dt = loc_tm(ds);
 
     lv_label_set_text_fmt(lbl_evday, "%s%02d-%02d-%04d",
                           ev_day_off == 0 ? "Today " : "",

@@ -76,7 +76,7 @@ static void table_setup(void)
 static void fmt_t(time_t t, char *out, int n)
 {
     if (t == 0) { snprintf(out, n, "-"); return; }
-    struct tm tm = *localtime(&t);
+    struct tm tm = loc_tm(t);
     snprintf(out, n, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
@@ -178,7 +178,7 @@ static void fill_current(void)
 static time_t day_start(int off)
 {
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
     tm.tm_isdst = -1;
     return mktime(&tm) - (time_t)off * 86400;
@@ -187,7 +187,7 @@ static time_t day_start(int off)
 static void set_day_label(lv_obj_t *lbl, const char *prefix, int off)
 {
     time_t ds = day_start(off);
-    struct tm dt = *localtime(&ds);
+    struct tm dt = loc_tm(ds);
     lv_label_set_text_fmt(lbl, "%s %02d-%02d-%02d", prefix,
                           dt.tm_mday, dt.tm_mon + 1, (dt.tm_year + 1900) % 100);
 }

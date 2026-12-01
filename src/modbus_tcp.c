@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -138,6 +139,25 @@ static int local_holding_reg(int addr, uint16_t *out)
     return -1;
 }
 
+/* A refused write is recorded, but a client repeating it every scan must
+ * not flood the audit trail: one entry, then at most one per minute with
+ * the number of refusals in between. */
+static void log_refused(const char *what, int addr)
+{
+    static time_t last;
+    static int    held;
+    time_t now = time(NULL);
+    if (last && now >= last && now - last < 60) { held++; return; }
+    if (held)
+        event_log("COMM", "TCP write to %s %d refused - 21 CFR mode "
+                  "(+%d more refused in the last minute)", what, addr, held);
+    else
+        event_log("COMM", "TCP write to %s %d refused - 21 CFR mode "
+                  "(remote change not attributable)", what, addr);
+    last = now;
+    held = 0;
+}
+
 /* returns 0 ok, -1 illegal address/value; `dirty` set when the config
  * must be persisted after the request completes */
 static int local_write_reg(int addr, uint16_t val, int *dirty)
@@ -147,15 +167,18 @@ static int local_write_reg(int addr, uint16_t val, int *dirty)
      * regulated function (alarm setpoints, acknowledge, store interval) and
      * record the refused attempt. Monitoring stays available read-only. */
     if (cfr_on()) {
-        event_log("COMM", "TCP write to reg %d refused - 21 CFR mode "
-                  "(remote change not attributable)", addr);
+        log_refused("reg", addr);
         return -1;
     }
+    /* a PLC that writes its setpoints every scan must not rewrite the
+     * settings file and the audit trail each time: same value = no change */
     if (addr >= 0 && addr < CH_TOTAL) {
         float v = (float)(int16_t)val / 10.0f;
         data_lock();
+        float old = g_ch[addr].alm_hi;
         g_ch[addr].alm_hi = v;
         data_unlock();
+        if (old == v) return 0;
         event_log("COMM", "TCP write: CH%d alarm HIGH = %.1f", addr + 1,
                   (double)v);
         *dirty = 1;
@@ -164,8 +187,10 @@ static int local_write_reg(int addr, uint16_t val, int *dirty)
     if (addr >= 40 && addr < 40 + CH_TOTAL) {
         float v = (float)(int16_t)val / 10.0f;
         data_lock();
+        float old = g_ch[addr - 40].alm_lo;
         g_ch[addr - 40].alm_lo = v;
         data_unlock();
+        if (old == v) return 0;
         event_log("COMM", "TCP write: CH%d alarm LOW = %.1f", addr - 39,
                   (double)v);
         *dirty = 1;
@@ -174,6 +199,7 @@ static int local_write_reg(int addr, uint16_t val, int *dirty)
     if (addr == 100) {
         int iv = (int)val;
         if (iv < 60 || iv > 3600) return -1;   /* 1 min .. 1 h */
+        if (g_cfg.store_interval == iv) return 0;
         g_cfg.store_interval = iv;
         event_log("COMM", "TCP write: store interval = %d s", iv);
         *dirty = 1;
@@ -228,6 +254,12 @@ static int process_pdu(int unit, const uint8_t *pdu, int plen, uint8_t *rsp)
         if (fc == 6 && plen >= 5) {
             int addr     = pdu[1] << 8 | pdu[2];
             uint16_t val = (uint16_t)(pdu[3] << 8 | pdu[4]);
+            /* card settings (input type, calibration, address) are as
+             * regulated as the recorder's own: same 21 CFR refusal */
+            if (cfr_on()) {
+                log_refused("card register", addr);
+                return exception(fc, 0x01, rsp);
+            }
             if (mb_service_write(slave, addr, val) != 0)
                 return exception(fc, 0x0B, rsp);
             event_log("COMM", "TCP gateway write: card %d reg %d = %u",
@@ -294,7 +326,35 @@ typedef struct {
     sock_t  s;
     uint8_t buf[300];
     int     len;
+    time_t  act;      /* last time this client sent anything */
 } client_t;
+
+#ifdef _WIN32
+#define SEND_FLAGS 0
+#else
+#define SEND_FLAGS MSG_NOSIGNAL   /* a vanished client must not kill us */
+#endif
+
+/* A SCADA PC that loses power never closes its connection: keepalive finds
+ * it within ~2 minutes, and a stuck reader can block a reply for at most
+ * 2 s instead of stopping the whole Modbus TCP service. */
+static void client_sock_opts(sock_t ns)
+{
+    int yes = 1;
+    setsockopt(ns, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof(yes));
+    setsockopt(ns, SOL_SOCKET, SO_KEEPALIVE, (const char *)&yes, sizeof(yes));
+#ifndef _WIN32
+    int idle = 60, intvl = 10, cnt = 6;
+    setsockopt(ns, IPPROTO_TCP, TCP_KEEPIDLE,  &idle,  sizeof(idle));
+    setsockopt(ns, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(ns, IPPROTO_TCP, TCP_KEEPCNT,   &cnt,   sizeof(cnt));
+    struct timeval tv = { 2, 0 };
+    setsockopt(ns, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#else
+    DWORD ms = 2000;
+    setsockopt(ns, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+#endif
+}
 
 static void client_data(client_t *c)
 {
@@ -310,7 +370,7 @@ static void client_data(client_t *c)
         if (rlen > 0) {
             rsp[4] = (uint8_t)((rlen + 1) >> 8);
             rsp[5] = (uint8_t)((rlen + 1) & 0xFF);
-            send(c->s, (const char *)rsp, 7 + rlen, 0);
+            send(c->s, (const char *)rsp, 7 + rlen, SEND_FLAGS);
         }
         memmove(c->buf, c->buf + 6 + flen, (size_t)(c->len - 6 - flen));
         c->len -= 6 + flen;
@@ -385,13 +445,21 @@ static void *tcp_thread(void *arg)
                 int slot = -1;
                 for (int i = 0; i < MAX_CLI && slot < 0; i++)
                     if (cli[i].s == SOCK_BAD) slot = i;
+                if (slot < 0) {
+                    /* table full: a new client wins over one that has been
+                     * silent for over a minute (dead PC, unplugged cable) */
+                    time_t now = time(NULL), oldest = now;
+                    for (int i = 0; i < MAX_CLI; i++)
+                        if (cli[i].act < oldest) { oldest = cli[i].act; slot = i; }
+                    if (slot >= 0 && now - oldest > 60) sock_close(cli[slot].s);
+                    else slot = -1;
+                }
                 if (slot < 0) sock_close(ns);   /* table full */
                 else {
-                    int yes = 1;
-                    setsockopt(ns, IPPROTO_TCP, TCP_NODELAY,
-                               (const char *)&yes, sizeof(yes));
+                    client_sock_opts(ns);
                     cli[slot].s = ns;
                     cli[slot].len = 0;
+                    cli[slot].act = time(NULL);
                 }
             }
         }
@@ -405,6 +473,7 @@ static void *tcp_thread(void *arg)
                 continue;
             }
             cli[i].len += n;
+            cli[i].act = time(NULL);
             client_data(&cli[i]);
         }
 

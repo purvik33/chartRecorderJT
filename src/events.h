@@ -13,7 +13,7 @@ void event_log(const char *category, const char *fmt, ...);
 typedef struct {
     char ts[20];     /* "YYYY-MM-DD HH:MM:SS" */
     char cat[12];    /* category */
-    char desc[80];   /* description */
+    char desc[200];  /* description (event_log writes up to 199) */
     char user[20];   /* user (or SYSTEM) */
 } event_rec_t;
 

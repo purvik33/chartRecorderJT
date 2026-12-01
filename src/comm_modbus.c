@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include <pthread.h>
 
 #ifdef _WIN32
@@ -109,8 +110,12 @@ static void mb_de_init(void)
     if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &rq) == 0 && rq.fd >= 0)
         de_fd = rq.fd;
     close(chip);
-    event_log("COMM", de_fd >= 0 ? "RS-485 DE ready on GPIO%d"
-                                 : "RS-485 DE GPIO%d unavailable", DE_GPIO_LINE);
+    static int told;                 /* once per run, not per reopen */
+    if (!told) {
+        told = 1;
+        event_log("COMM", de_fd >= 0 ? "RS-485 DE ready on GPIO%d"
+                                     : "RS-485 DE GPIO%d unavailable", DE_GPIO_LINE);
+    }
 }
 
 static void mb_de_set(int on)
@@ -134,10 +139,15 @@ static serial_t serial_open(const char *port, int baud)
     case 38400:  sp = B38400;  break;
     case 57600:  sp = B57600;  break;
     case 115200: sp = B115200; break;
-    default:
+    default: {
+        static int told;             /* the port is reopened after errors */
         sp = B9600;
-        event_log("COMM", "Unknown baud %d - falling back to 9600", baud);
+        if (!told) {
+            told = 1;
+            event_log("COMM", "Unknown baud %d - falling back to 9600", baud);
+        }
         break;
+    }
     }
     struct termios tio;
     tcgetattr(fd, &tio);
@@ -687,6 +697,11 @@ void *comm_modbus_thread(void *arg)
                     ch->value = cnt / (ch->div > 0 ? ch->div : scale);
                 }
                 ch->value += ch->offset;   /* calibration offset (PV trim) */
+                if (!isfinite(ch->value)) {   /* garbage float from the card */
+                    ch->value  = 0;
+                    ch->status = CH_OPEN;
+                    continue;
+                }
                 if (ch->status == CH_COMM || ch->status == CH_OPEN ||
                     ch->status == CH_SKIP || ch->status == CH_UNDER ||
                     ch->status == CH_OVER)

@@ -1,4 +1,5 @@
 #include "history.h"
+#include "data_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,7 @@ int history_load(time_t day_start, int group, trend_day_t *out)
     memset(cnt, 0, sizeof(cnt));
     memset(out, 0, sizeof(*out));
 
-    struct tm dt = *localtime(&day_start);
+    struct tm dt = loc_tm(day_start);
     char path[64];
     snprintf(path, sizeof(path), "logs/%04d-%02d-%02d.csv",
              dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);

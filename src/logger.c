@@ -26,17 +26,47 @@ static void msleep(int ms) { usleep(ms * 1000); }
 static void make_dir(const char *p) { mkdir(p, 0755); }
 #endif
 
+/* ---- storage health -------------------------------------------------- */
+static volatile int store_bad[STORE_CLASSES];
+static volatile int clk_suspect;
+
+static const char *store_name[STORE_CLASSES] = {
+    "process data", "alarm records", "audit trail"
+};
+
+void storage_note(int cls, int ok)
+{
+    if (cls < 0 || cls >= STORE_CLASSES) return;
+    int was = store_bad[cls];
+    store_bad[cls] = !ok;
+    /* the audit trail cannot report its own failure into itself */
+    if (cls == STORE_EVENT || was == !ok) return;
+    if (!ok) event_log("SYSTEM", "STORAGE FAULT: %s could not be written",
+                       store_name[cls]);
+    else     event_log("SYSTEM", "Storage writing again: %s", store_name[cls]);
+}
+
+int storage_fault(void)
+{
+    for (int i = 0; i < STORE_CLASSES; i++)
+        if (store_bad[i]) return 1;
+    return 0;
+}
+
+int clock_suspect(void) { return clk_suspect; }
+
 /* Force a file's buffered data all the way onto the storage medium, so a
  * power cut can lose at most the row being written now - never a previously
- * stored row and never the filesystem structure itself. */
-static void file_durable(FILE *f)
+ * stored row and never the filesystem structure itself. 0 = on the medium. */
+static int file_durable(FILE *f)
 {
-    fflush(f);
+    int bad = fflush(f) != 0 || ferror(f);
 #ifdef _WIN32
     _commit(_fileno(f));
 #else
-    fsync(fileno(f));
+    if (fsync(fileno(f)) != 0) bad = 1;
 #endif
+    return bad ? -1 : 0;
 }
 
 /* fsync the directory too, so a freshly created day file's directory entry
@@ -78,7 +108,8 @@ static const char *status_txt(ch_status_t s)
     }
 }
 
-static void write_sample(time_t when)
+/* 0 = the row is on the medium */
+static int write_sample(time_t when)
 {
     struct tm tmv;
     struct tm *tm = loc_time(&when, &tmv);
@@ -89,10 +120,17 @@ static void write_sample(time_t when)
 
     FILE *f = fopen(path, "r");
     int new_file = (f == NULL);
-    if (f) fclose(f);
+    int torn = 0;
+    if (f) {   /* a power cut mid-row leaves no newline: start a fresh line */
+        if (fseek(f, -1, SEEK_END) == 0) {
+            int c = fgetc(f);
+            torn = (c != EOF && c != '\n');
+        }
+        fclose(f);
+    }
 
     f = fopen(path, "a");
-    if (!f) return;
+    if (!f) return -1;
 
     float  val[CH_TOTAL];
     ch_status_t st[CH_TOTAL];
@@ -103,9 +141,13 @@ static void write_sample(time_t when)
         val[i] = g_ch[i].value;
         st[i]  = g_ch[i].status;
         memcpy(tags[i], g_ch[i].tag, sizeof(tags[i]));
+        tags[i][sizeof(tags[i]) - 1] = 0;
+        for (char *p = tags[i]; *p; p++)          /* keep the CSV columns */
+            if (*p == ',' || (unsigned char)*p < 0x20) *p = ' ';
     }
     data_unlock();
 
+    if (torn) fputc('\n', f);
     if (new_file) {
         fprintf(f, "timestamp");
         for (int i = 0; i < CH_TOTAL; i++)
@@ -120,15 +162,68 @@ static void write_sample(time_t when)
         fprintf(f, ",%.3f,%s", (double)val[i], status_txt(st[i]));
     fprintf(f, "\n");
 
-    file_durable(f);                 /* flush this row to the card before close */
-    fclose(f);
+    int r = file_durable(f);         /* flush this row to the card before close */
+    if (fclose(f) != 0) r = -1;
     if (new_file) dir_durable("logs");   /* make the new file's dirent durable */
+    return r;
 }
+
+/* Time of the newest stored sample (0 if none): the last row of the newest
+ * day file. Used at start to detect a clock that went backwards - the Pi has
+ * no battery clock, so after a power cut with no time server it may start at
+ * an old date and every new record would be stamped wrong. */
+#ifndef _WIN32
+static time_t newest_sample_time(void)
+{
+    DIR *dp = opendir("logs");
+    if (!dp) return 0;
+    char best[15] = "";
+    struct dirent *e;
+    while ((e = readdir(dp)) != NULL) {
+        const char *n = e->d_name;
+        int y, m, d;
+        if (strlen(n) != 14 || strcmp(n + 10, ".csv")) continue;
+        if (sscanf(n, "%4d-%2d-%2d", &y, &m, &d) != 3) continue;
+        if (strcmp(n, best) > 0) memcpy(best, n, 15);
+    }
+    closedir(dp);
+    if (!best[0]) return 0;
+
+    char path[64];
+    snprintf(path, sizeof(path), "logs/%s", best);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        fseek(f, sz > 16384 ? sz - 16384 : 0, SEEK_SET);
+    }
+    char line[1024];
+    time_t last = 0;
+    while (fgets(line, sizeof(line), f)) {
+        struct tm t;
+        memset(&t, 0, sizeof(t));
+        if (sscanf(line, "%4d-%2d-%2d %2d:%2d:%2d", &t.tm_year, &t.tm_mon,
+                   &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec) != 6)
+            continue;
+        t.tm_year -= 1900; t.tm_mon -= 1; t.tm_isdst = -1;
+        time_t v = mktime(&t);
+        if (v != (time_t)-1 && v > last) last = v;
+    }
+    fclose(f);
+    return last;
+}
+#else
+static time_t newest_sample_time(void) { return 0; }
+#endif
 
 /* Retention: remove day-based log files (logs/YYYY-MM-DD.csv,
  * logs/events-YYYY-MM-DD.csv, logs/alarms-YYYY-MM-DD.csv) older than
  * LOG_RETENTION_DAYS. Only names matching the dated pattern exactly are
  * touched - anything else in logs/ is left strictly alone. */
+/* at most this many files (3 per day: data, alarms, events) per pass; the
+ * pass runs once a day, so a wrong clock can never empty the store at once */
+#define RETENTION_MAX_FILES 9
+
 #ifndef _WIN32
 static int log_file_age_days(const char *name, time_t now)
 {
@@ -162,19 +257,28 @@ static void logger_rotate(void)
     if (!dp) return;
 
     int keep = g_cfg.retention_days;
-    if (keep <= 0) { closedir(dp); return; }   /* 0 = keep until disk-full */
+    if (keep <= 0 || clk_suspect) { closedir(dp); return; }
 
     time_t now = time(NULL);
     struct dirent *e;
-    while ((e = readdir(dp)) != NULL) {
+    int removed = 0;
+    char first[40] = "";
+    while ((e = readdir(dp)) != NULL && removed < RETENTION_MAX_FILES) {
         int age = log_file_age_days(e->d_name, now);
         if (age > keep) {
             char path[300];
             snprintf(path, sizeof(path), "logs/%s", e->d_name);
-            remove(path);
+            if (remove(path) == 0) {
+                if (!first[0]) snprintf(first, sizeof(first), "%s", e->d_name);
+                removed++;
+            }
         }
     }
     closedir(dp);
+    if (removed)
+        event_log("SYSTEM", "Retention (%d days): removed %d old log file%s (%s%s)",
+                  keep, removed, removed == 1 ? "" : "s", first,
+                  removed > 1 ? " ..." : "");
 }
 
 /* ---- disk-full safety net --------------------------------------------------
@@ -248,11 +352,14 @@ static void disk_ensure_space(const char *t) { (void)t; }
  * start": a 1-minute interval stores at 10:01:00, 10:02:00, ...; a
  * 5-minute interval at 10:05:00, 10:10:00, ... The stored timestamp
  * is the boundary itself, so the CSV rows line up exactly. */
+static time_t last_written;   /* boundary of the newest stored row */
+
 static void *logger_thread(void *arg)
 {
     (void)arg;
     long last_slot = -1;
     long last_rot_day = -1;
+    int  write_fail = 0;
     while (1) {
         msleep(1000);
 
@@ -281,8 +388,27 @@ static void *logger_thread(void *arg)
             char today_str[11];
             snprintf(today_str, sizeof(today_str), "%04d-%02d-%02d",
                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+            time_t stamp = now - (sod % iv);  /* the boundary */
+            if (stamp <= last_written) {
+                /* the clock went back: writing now would duplicate or put
+                 * rows out of order. Hold until time passes the last row. */
+                if (!clk_suspect) {
+                    clk_suspect = 1;
+                    event_log("SYSTEM", "CLOCK FAULT: system time is before the "
+                              "last stored sample - logging held");
+                }
+                continue;
+            }
+            if (clk_suspect) {
+                clk_suspect = 0;
+                event_log("SYSTEM", "Clock OK again - logging resumed");
+            }
             disk_ensure_space(today_str);     /* free space before writing */
-            write_sample(now - (sod % iv));   /* stamp the boundary */
+            int ok = (write_sample(stamp) == 0);
+            if (ok) last_written = stamp;
+            /* one failed row can be a glitch; two in a row is a fault */
+            write_fail = ok ? 0 : write_fail + 1;
+            if (ok || write_fail >= 2) storage_note(STORE_DATA, ok);
         }
     }
     return NULL;
@@ -291,6 +417,19 @@ static void *logger_thread(void *arg)
 void logger_init(void)
 {
     make_dir("logs");
+
+    /* clock check BEFORE anything is pruned or written */
+    last_written = newest_sample_time();
+    if (last_written && time(NULL) + 60 < last_written) {
+        clk_suspect = 1;
+        struct tm lt;
+        loc_time(&last_written, &lt);
+        event_log("SYSTEM", "CLOCK FAULT: system time is before the last stored "
+                  "sample (%04d-%02d-%02d %02d:%02d) - set the date and time",
+                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                  lt.tm_hour, lt.tm_min);
+    }
+
     logger_rotate();               /* prune stale logs at boot */
 
     {   /* free-space safety check before the first sample is ever written */

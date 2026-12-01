@@ -116,9 +116,23 @@ static int url_safe(const char *s)
     return 1;
 }
 
+/* a GitHub token is letters, digits and '_' only; anything else is not a
+ * token and must never reach the shell command line */
+static int token_ok(const char *t)
+{
+    if (!*t) return 0;
+    for (; *t; t++) {
+        char c = *t;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
 static void auth_arg(char *buf, int n)
 {
-    if (g_cfg.update_token[0])
+    if (token_ok(g_cfg.update_token))
         snprintf(buf, (size_t)n, "-H \"Authorization: Bearer %s\" ",
                  g_cfg.update_token);
     else

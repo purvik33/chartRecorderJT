@@ -106,6 +106,6 @@ typedef struct {
 extern app_cfg_t g_cfg;
 
 void config_load(void);   /* reads recorder.ini; missing file = defaults */
-void config_save(void);   /* writes recorder.ini incl. channel setup */
+int  config_save(void);  /* 0 = on the medium; never leaves a half file */   /* writes recorder.ini incl. channel setup */
 
 #endif

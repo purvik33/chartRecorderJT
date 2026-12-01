@@ -43,6 +43,20 @@ typedef struct {
     ch_status_t status;
 } channel_t;
 
+/* Thread-safe local time. localtime() returns a pointer into ONE buffer
+ * shared by every thread: the poll thread stamping an alarm row while the
+ * web thread converts another day could put the wrong date on the record. */
+static inline struct tm loc_tm(time_t t)
+{
+    struct tm out;
+#ifdef _WIN32
+    localtime_s(&out, &t);
+#else
+    localtime_r(&t, &out);
+#endif
+    return out;
+}
+
 extern channel_t g_ch[CH_TOTAL];
 
 void data_model_init(void);

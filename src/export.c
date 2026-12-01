@@ -104,9 +104,9 @@ int export_range(time_t t0, time_t t1, char *msg, size_t msglen)
         return -1;
     }
 
-    struct tm a = *localtime(&t0);
+    struct tm a = loc_tm(t0);
     char dest[256];
-    struct tm b = *localtime(&t1);
+    struct tm b = loc_tm(t1);
     snprintf(dest, sizeof(dest),
              "%sdata_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
              usb,
@@ -121,7 +121,7 @@ int export_range(time_t t0, time_t t1, char *msg, size_t msglen)
 
     /* walk the day files covering the requested span */
     for (time_t day = t0 - 86400; day <= t1 + 86400; day += 86400) {
-        struct tm dt = *localtime(&day);
+        struct tm dt = loc_tm(day);
         char path[64];
         snprintf(path, sizeof(path), "logs/%04d-%02d-%02d.csv",
                  dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
@@ -160,8 +160,8 @@ int export_events_range(time_t t0, time_t t1, char *msg, size_t msglen)
         return -1;
     }
 
-    struct tm a = *localtime(&t0);
-    struct tm b = *localtime(&t1);
+    struct tm a = loc_tm(t0);
+    struct tm b = loc_tm(t1);
     char dest[256];
     snprintf(dest, sizeof(dest),
              "%sevents_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
@@ -176,7 +176,7 @@ int export_events_range(time_t t0, time_t t1, char *msg, size_t msglen)
     char line[300];
 
     for (time_t day = t0 - 86400; day <= t1 + 86400; day += 86400) {
-        struct tm dt = *localtime(&day);
+        struct tm dt = loc_tm(day);
         char path[64];
         snprintf(path, sizeof(path), "logs/events-%04d-%02d-%02d.csv",
                  dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
@@ -224,8 +224,8 @@ int export_alarms_range(time_t t0, time_t t1, char *msg, size_t msglen)
         return 0;
     }
 
-    struct tm a = *localtime(&t0);
-    struct tm b = *localtime(&t1);
+    struct tm a = loc_tm(t0);
+    struct tm b = loc_tm(t1);
     char dest[256];
     snprintf(dest, sizeof(dest),
              "%salarms_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
@@ -331,7 +331,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     /* distinct calendar days in the range */
     int nd = 0; char prev[11] = "";
     for (time_t d = t0; d <= t1 + 86400 && nd < 400; d += 86400) {
-        struct tm dt = *localtime(&d);
+        struct tm dt = loc_tm(d);
         char ds[11];
         snprintf(ds, sizeof(ds), "%04d-%02d-%02d",
                  dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
@@ -400,12 +400,12 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     const float PW = 595, PH = 842, M = 40;
     const float LW = 842, LH = 595;
 
-    time_t now = time(NULL); struct tm nt = *localtime(&now);
+    time_t now = time(NULL); struct tm nt = loc_tm(now);
     char rid[40];
     snprintf(rid, sizeof(rid), "PR40-%04d%02d%02d-%02d%02d%02d",
              nt.tm_year + 1900, nt.tm_mon + 1, nt.tm_mday,
              nt.tm_hour, nt.tm_min, nt.tm_sec);
-    struct tm a = *localtime(&t0), b = *localtime(&t1);
+    struct tm a = loc_tm(t0), b = loc_tm(t1);
     char per[80], gen[40], sbuf[24], dbuf[16];
     snprintf(per, sizeof(per),
              "%04d-%02d-%02d %02d:%02d  to  %04d-%02d-%02d %02d:%02d",
@@ -500,7 +500,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     }
     for (int k = 0; k <= 6; k++) {
         float fr = k / 6.0f; time_t tt = t0 + (time_t)(fr * (double)(t1 - t0));
-        struct tm xt = *localtime(&tt); char xl[20];
+        struct tm xt = loc_tm(tt); char xl[20];
         snprintf(xl, sizeof(xl), "%02d-%02d %02d:%02d",
                  xt.tm_mon + 1, xt.tm_mday, xt.tm_hour, xt.tm_min);
         pdf_text(pd, cx0 + cw * fr - 24, cy0 + chh + 14, 7.5f, 0,
@@ -565,7 +565,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
                 }
                 ry += 14;
             }
-            struct tm rt = *localtime(&t); char tbuf[12];
+            struct tm rt = loc_tm(t); char tbuf[12];
             snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d",
                      rt.tm_hour, rt.tm_min, rt.tm_sec);
             rc_rstrip(line);

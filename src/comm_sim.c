@@ -42,6 +42,12 @@ void comm_init(void)
             g_ch[i].value  = 0;
             g_ch[i].status = CH_SKIP;
         }
+        /* fitted channels show "no communication" until their card has
+         * really answered - never the start-up demo values as live data */
+        for (int i = 0; i < g_cfg.cards * CH_PER_GROUP && i < CH_TOTAL; i++) {
+            g_ch[i].value  = 0;
+            g_ch[i].status = CH_COMM;
+        }
         data_unlock();
         pthread_create(&t, NULL, comm_modbus_thread, NULL);
     } else {

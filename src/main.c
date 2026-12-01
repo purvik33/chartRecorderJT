@@ -13,6 +13,7 @@
 #include "diag.h"
 #include "ui/ui.h"
 #include <time.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,12 @@ static void recorder_stop_log(void)
 {
     event_log("SYSTEM", "Recorder stopped");
 }
+
+/* systemd stops the service with SIGTERM: leave through exit() so the
+ * "Recorder stopped" audit entry is written (the default action would
+ * end the process without it) */
+static volatile sig_atomic_t stop_req;
+static void on_term(int sig) { (void)sig; stop_req = 1; }
 
 /* Minimal, dependency-free sd_notify(3): lets systemd's software watchdog
  * (WatchdogSec=) detect a hung UI thread and restart us - no libsystemd. */
@@ -176,6 +183,11 @@ int main(int argc, char **argv)
     event_log("SYSTEM", "Recorder started (%s)",
               g_cfg.source == SRC_MODBUS ? "input cards" : "demo mode");
     atexit(recorder_stop_log);
+    signal(SIGTERM, on_term);
+    signal(SIGINT,  on_term);
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);   /* a web/TCP client closing early is normal */
+#endif
 
     ui_init();
     comm_init();       /* demo data or Modbus RTU thread per config */
@@ -209,8 +221,13 @@ int main(int argc, char **argv)
 
         /* watchdog heartbeat from the UI loop: if lv_timer_handler ever
          * hangs, these stop and systemd restarts us (WatchdogSec) */
+        /* (a clock set backwards must not stop the heartbeat) */
         time_t nowt = time(NULL);
-        if (nowt - last_wd >= 10) { last_wd = nowt; sd_notify_raw("WATCHDOG=1"); }
+        if (nowt - last_wd >= 10 || nowt < last_wd) {
+            last_wd = nowt;
+            sd_notify_raw("WATCHDOG=1");
+        }
+        if (stop_req) exit(0);
     }
     return 0;
 }

@@ -7,8 +7,10 @@
  * event_audit_verify(). The chain per day file is seeded from a fixed
  * genesis derived from the date. */
 #include "events.h"
+#include "data_model.h"
 #include "users.h"
 #include "crypto.h"
+#include "logger.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -31,6 +33,16 @@ static pthread_mutex_t ev_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char ev_day[11]  = "";   /* day whose chain is currently loaded */
 static char ev_prev[65] = "";   /* previous entry's hash (hex)         */
 
+static int ev_is_hash(const char *h)
+{
+    if (strlen(h) != 64) return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = h[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
 static void ev_genesis(const char *date, char out[65])
 {
     char seed[40];
@@ -45,18 +57,42 @@ static void ev_load_prev(const char *path, const char *date)
     ev_genesis(date, ev_prev);
     FILE *f = fopen(path, "r");
     if (!f) return;
-    char l[512], last[512] = "";
-    while (fgets(l, sizeof(l), f))
-        if (strncmp(l, "timestamp", 9) && l[0] != '\n' && l[0] != '\r')
-            snprintf(last, sizeof(last), "%s", l);
+    char l[512];
+    while (fgets(l, sizeof(l), f)) {
+        if (!strncmp(l, "timestamp", 9)) continue;
+        char *h = strrchr(l, ',');
+        if (!h) continue;
+        h++;
+        size_t n = strlen(h);
+        while (n && (h[n-1] == '\n' || h[n-1] == '\r' || h[n-1] == ' ')) h[--n] = 0;
+        if (ev_is_hash(h)) { memcpy(ev_prev, h, 64); ev_prev[64] = 0; }
+    }
     fclose(f);
-    if (!last[0]) return;
-    char *h = strrchr(last, ',');
-    if (!h) return;
-    h++;
-    size_t n = strlen(h);
-    while (n && (h[n-1] == '\n' || h[n-1] == '\r' || h[n-1] == ' ')) h[--n] = 0;
-    if (n == 64) { memcpy(ev_prev, h, 64); ev_prev[64] = 0; }
+}
+
+/* 1 when the file exists and its last byte is not a newline (the previous
+ * entry was cut short by a power failure): the next entry must start on a
+ * line of its own or it would be glued onto the torn one */
+static int ev_needs_newline(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int need = 0;
+    if (fseek(f, -1, SEEK_END) == 0) {
+        int c = fgetc(f);
+        need = (c != EOF && c != '\n');
+    }
+    fclose(f);
+    return need;
+}
+
+/* audit fields are comma-separated, one entry per line: no field may carry
+ * a comma or a line break (a user name or a channel tag could) */
+static void ev_clean(char *p)
+{
+    for (; *p; p++)
+        if (*p == ',') *p = ';';
+        else if ((unsigned char)*p < 0x20) *p = ' ';
 }
 
 void event_log(const char *category, const char *fmt, ...)
@@ -67,10 +103,10 @@ void event_log(const char *category, const char *fmt, ...)
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
-    for (char *p = msg; *p; p++) if (*p == ',') *p = ';';
+    ev_clean(msg);
 
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     char date[11], ts[20];
     snprintf(date, sizeof(date), "%04d-%02d-%02d",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
@@ -80,9 +116,10 @@ void event_log(const char *category, const char *fmt, ...)
     char path[64];
     snprintf(path, sizeof(path), "logs/events-%s.csv", date);
 
-    const char *user = "SYSTEM";
+    char user[40] = "SYSTEM";
     if (strcmp(category, "SYSTEM") != 0 && strcmp(category, "COMM") != 0)
-        user = cfr_user_name();
+        snprintf(user, sizeof(user), "%s", cfr_user_name());
+    ev_clean(user);
 
     pthread_mutex_lock(&ev_mtx);
     ev_mkdir();
@@ -102,34 +139,39 @@ void event_log(const char *category, const char *fmt, ...)
     snprintf(hin, sizeof(hin), "%s|%s", ev_prev, core);
     sha256_hex(hin, nh);
 
+    int torn = new_file ? 0 : ev_needs_newline(path);
     FILE *f = fopen(path, "a");
+    int ok = 0;
     if (f) {
-        if (new_file)
-            fprintf(f, "timestamp,category,description,user,hash\n");
-        fprintf(f, "%s,%s\n", core, nh);
+        ok = 1;
+        if (torn && fputs("\n", f) < 0) ok = 0;
+        if (new_file &&
+            fputs("timestamp,category,description,user,hash\n", f) < 0) ok = 0;
+        if (fprintf(f, "%s,%s\n", core, nh) < 0) ok = 0;
         /* flush the audit entry to the medium before returning: a power cut
          * must not silently drop the tail of the tamper-evident trail */
-        fflush(f);
+        if (fflush(f) != 0) ok = 0;
 #ifdef _WIN32
         _commit(_fileno(f));
 #else
-        fsync(fileno(f));
+        if (fsync(fileno(f)) != 0) ok = 0;
         if (new_file) {
             int d = open("logs", O_RDONLY | O_DIRECTORY);
             if (d >= 0) { fsync(d); close(d); }
         }
 #endif
-        fclose(f);
-        memcpy(ev_prev, nh, 65);
+        if (fclose(f) != 0) ok = 0;
+        if (ok) memcpy(ev_prev, nh, 65);
     }
     pthread_mutex_unlock(&ev_mtx);
+    storage_note(STORE_EVENT, ok);
 }
 
 int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
 {
     int n = 0;
     for (time_t day = t0; day <= t1 + 86400; day += 86400) {
-        struct tm dt = *localtime(&day);
+        struct tm dt = loc_tm(day);
         char path[64];
         snprintf(path, sizeof(path), "logs/events-%04d-%02d-%02d.csv",
                  dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
@@ -139,10 +181,15 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             if (!strncmp(line, "timestamp", 9)) continue;
-            char ts[20] = "", cat[12] = "", desc[80] = "",
-                 user[20] = "", hash[72] = "";
+            if (!strchr(line, '\n') && !feof(f)) {   /* over-long: skip rest */
+                int c;
+                while ((c = fgetc(f)) != EOF && c != '\n') { }
+                continue;
+            }
+            char ts[20] = "", cat[12] = "", desc[200] = "",
+                 user[40] = "", hash[72] = "";
             /* description is comma-sanitised by event_log, so this is safe */
-            if (sscanf(line, "%19[^,],%11[^,],%79[^,],%19[^,],%71[^\r\n]",
+            if (sscanf(line, "%19[^,],%11[^,],%199[^,],%39[^,],%71[^\r\n]",
                        ts, cat, desc, user, hash) < 4)
                 continue;
             if (filter == 1 && !strcmp(cat, "COMM")) continue;
@@ -185,14 +232,18 @@ int event_audit_verify(const char *date, char *msg, size_t msglen)
     ev_genesis(date, prev);
 
     char line[512];
-    int entry = 0;
+    int entry = 0, torn = 0, torn_at = 0;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "timestamp", 9)) continue;
         size_t n = strlen(line);
         while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
         if (!n) continue;
         char *h = strrchr(line, ',');
-        if (!h) { fclose(f); snprintf(msg, msglen, "Malformed entry %d", entry+1); return entry+1; }
+        if (!h || !ev_is_hash(h + 1)) {
+            if (!torn) torn_at = entry + 1;
+            torn++;
+            continue;
+        }
         *h = 0;
         const char *stored = h + 1;
 
@@ -209,7 +260,12 @@ int event_audit_verify(const char *date, char *msg, size_t msglen)
         memcpy(prev, stored, 65);
     }
     fclose(f);
-    snprintf(msg, msglen, "Audit trail intact - %d entries verified (%s)",
-             entry, date);
+    if (torn)
+        snprintf(msg, msglen, "Audit trail intact - %d entries verified (%s); "
+                 "%d incomplete entr%s from a power cut (first after entry %d)",
+                 entry, date, torn, torn == 1 ? "y" : "ies", torn_at - 1);
+    else
+        snprintf(msg, msglen, "Audit trail intact - %d entries verified (%s)",
+                 entry, date);
     return 0;
 }

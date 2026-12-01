@@ -13,6 +13,8 @@
 #include "email.h"
 #include "version.h"
 #include "modbus_tcp.h"   /* net_apply() / wifi_apply() */
+#include "logger.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -718,12 +720,14 @@ static void api_live(wsock_t s)
     int o = 0;
 
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     o += snprintf(body + o, sizeof(body) - (size_t)o,
                   "{\"fw\":\"" FW_VERSION "\",\"grp\":%d,\"link\":%d,"
-                  "\"alarms\":%d,\"time\":\"%02d:%02d:%02d\",\"ch\":[",
+                  "\"alarms\":%d,\"time\":\"%02d:%02d:%02d\","
+                  "\"storage\":%d,\"clock\":%d,\"ch\":[",
                   ui_group() + 1, comm_link_ok(), alarm_active_count(),
-                  tm.tm_hour, tm.tm_min, tm.tm_sec);
+                  tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  storage_fault() ? 0 : 1, clock_suspect() ? 0 : 1);
 
     int nch = g_cfg.cards * CH_PER_GROUP;
     data_lock();
@@ -736,7 +740,8 @@ static void api_live(wsock_t s)
                       "\"value\":%.3f,\"status\":\"%s\","
                       "\"lo\":%g,\"hi\":%g,\"rlo\":%g,\"rhi\":%g,\"dec\":%d}",
                       i ? "," : "", i + 1, tag, unit,
-                      (double)g_ch[i].value, st_txt(g_ch[i].status),
+                      isfinite(g_ch[i].value) ? (double)g_ch[i].value : 0.0,
+                      st_txt(g_ch[i].status),
                       (double)g_ch[i].alm_lo, (double)g_ch[i].alm_hi,
                       (double)g_ch[i].lo, (double)g_ch[i].hi,
                       g_ch[i].lin ? g_ch[i].decimals : 1);
@@ -747,23 +752,27 @@ static void api_live(wsock_t s)
     http_send(s, "200 OK", "application/json", body, (size_t)o);
 }
 
+static int day_cmp(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+/* every stored day, oldest first - the dashboard's date pickers, range CSV
+ * and PDF report are built from this list, so it must never be cut short */
 static void api_days(wsock_t s)
 {
-    static char body[4096];
-    int o = 0, cnt = 0;
-    o += snprintf(body + o, sizeof(body) - (size_t)o, "[");
-
+    enum { MAXD = 40000 };                    /* > 100 years of days */
+    char (*days)[11] = malloc((size_t)MAXD * 11);
+    if (!days) { http_send(s, "500 Internal Server Error", "text/plain", "mem", 3); return; }
+    int cnt = 0;
 #ifdef _WIN32
     struct _finddata_t fd;
     intptr_t h = _findfirst("logs\\*.csv", &fd);
     if (h != -1) {
         do {
             if (strlen(fd.name) == 14 && fd.name[4] == '-' &&
-                fd.name[7] == '-' && cnt < 64 &&
-                o < (int)sizeof(body) - 32) {
-                o += snprintf(body + o, sizeof(body) - (size_t)o,
-                              "%s\"%.10s\"", cnt ? "," : "", fd.name);
-                cnt++;
+                fd.name[7] == '-' && cnt < MAXD) {
+                memcpy(days[cnt], fd.name, 10); days[cnt][10] = 0; cnt++;
             }
         } while (_findnext(h, &fd) == 0);
         _findclose(h);
@@ -772,21 +781,28 @@ static void api_days(wsock_t s)
     DIR *d = opendir("logs");
     if (d) {
         struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
+        while ((e = readdir(d)) != NULL && cnt < MAXD) {
             if (strlen(e->d_name) == 14 &&
                 strcmp(e->d_name + 10, ".csv") == 0 &&
-                e->d_name[4] == '-' && e->d_name[7] == '-' &&
-                cnt < 64 && o < (int)sizeof(body) - 32) {
-                o += snprintf(body + o, sizeof(body) - (size_t)o,
-                              "%s\"%.10s\"", cnt ? "," : "", e->d_name);
-                cnt++;
+                e->d_name[4] == '-' && e->d_name[7] == '-') {
+                memcpy(days[cnt], e->d_name, 10); days[cnt][10] = 0; cnt++;
             }
         }
         closedir(d);
     }
 #endif
-    o += snprintf(body + o, sizeof(body) - (size_t)o, "]");
-    http_send(s, "200 OK", "application/json", body, (size_t)o);
+    qsort(days, (size_t)cnt, 11, day_cmp);
+    size_t cap = (size_t)cnt * 13 + 8;
+    char *body = malloc(cap);
+    if (!body) { free(days); http_send(s, "500 Internal Server Error", "text/plain", "mem", 3); return; }
+    size_t o = 0;
+    body[o++] = '[';
+    for (int i = 0; i < cnt; i++)
+        o += (size_t)snprintf(body + o, cap - o, "%s\"%s\"", i ? "," : "", days[i]);
+    body[o++] = ']';
+    http_send(s, "200 OK", "application/json", body, o);
+    free(body);
+    free(days);
 }
 
 /* /logs/<name>.csv - name restricted to letters, digits and '-' so
@@ -922,9 +938,29 @@ static void api_config_get(wsock_t s, const char *req)
  * save to recorder.ini, so a static IP never reached the live interface. */
 static int g_net_dirty, g_wifi_dirty;
 
+/* a finite number in a sane range, the whole text used; else unchanged */
+static void setf(float *dst, const char *v)
+{
+    char *end;
+    double x = strtod(v, &end);
+    while (*end == ' ') end++;
+    if (end == v || *end || !isfinite(x) || x < -1e7 || x > 1e7) return;
+    *dst = (float)x;
+}
+
+/* CSV files and the settings file are line- and comma-separated */
+static void clean_field(char *p)
+{
+    for (; *p; p++) if (*p == ',') *p = ' ';
+}
+
 /* apply one key=value pair to the running config (validated) */
 static void cfg_set(const char *k, const char *v)
 {
+    /* a line break in a value would inject extra lines into recorder.ini
+     * (e.g. a new PIN) - refuse any control character outright */
+    for (const char *p = v; *p; p++)
+        if ((unsigned char)*p < 0x20 || *p == 0x7f) return;
     if (!strncmp(k, "net_", 4))  g_net_dirty  = 1;
     if (!strncmp(k, "wifi_", 5)) g_wifi_dirty = 1;
     if (0) {}
@@ -984,7 +1020,7 @@ static void cfg_set(const char *k, const char *v)
     else if (!strncmp(k, "user", 4) && k[4] >= '0' && k[4] <= '7' && k[5] == '_') {
         cfr_user_t *u = &g_cfg.users[k[4] - '0'];
         const char *f = k + 6;
-        if (!strcmp(f, "name"))        SETSTR(u->name, v);
+        if (!strcmp(f, "name"))      { SETSTR(u->name, v); clean_field(u->name); }
         else if (!strcmp(f, "role"))   u->role   = clampi(atoi(v), 0, 3);
         else if (!strcmp(f, "active")) u->active = atoi(v) ? 1 : 0;
         else if (!strcmp(f, "expiry")) u->pin_expiry = clampi(atoi(v), 0, 3650);
@@ -998,17 +1034,17 @@ static void cfg_set(const char *k, const char *v)
             const char *f = us + 1;
             channel_t *c = &g_ch[idx];
             data_lock();
-            if (!strcmp(f, "tag"))        SETSTR(c->tag, v);
-            else if (!strcmp(f, "unit"))  SETSTR(c->unit, v);
-            else if (!strcmp(f, "lo"))    c->lo     = (float)atof(v);
-            else if (!strcmp(f, "hi"))    c->hi     = (float)atof(v);
-            else if (!strcmp(f, "almhi")) c->alm_hi = (float)atof(v);
-            else if (!strcmp(f, "almlo")) c->alm_lo = (float)atof(v);
-            else if (!strcmp(f, "lin"))   c->lin    = atoi(v);
-            else if (!strcmp(f, "cntlo")) c->cnt_lo = (float)atof(v);
-            else if (!strcmp(f, "cnthi")) c->cnt_hi = (float)atof(v);
-            else if (!strcmp(f, "dec"))   c->decimals = atoi(v);
-            else if (!strcmp(f, "offset")) c->offset = (float)atof(v);
+            if (!strcmp(f, "tag"))      { SETSTR(c->tag, v);  clean_field(c->tag); }
+            else if (!strcmp(f, "unit")) { SETSTR(c->unit, v); clean_field(c->unit); }
+            else if (!strcmp(f, "lo"))    setf(&c->lo, v);
+            else if (!strcmp(f, "hi"))    setf(&c->hi, v);
+            else if (!strcmp(f, "almhi")) setf(&c->alm_hi, v);
+            else if (!strcmp(f, "almlo")) setf(&c->alm_lo, v);
+            else if (!strcmp(f, "lin"))   c->lin    = atoi(v) ? 1 : 0;
+            else if (!strcmp(f, "cntlo")) setf(&c->cnt_lo, v);
+            else if (!strcmp(f, "cnthi")) setf(&c->cnt_hi, v);
+            else if (!strcmp(f, "dec"))   c->decimals = clampi(atoi(v), 0, 4);
+            else if (!strcmp(f, "offset")) setf(&c->offset, v);
             data_unlock();
         }
     }
@@ -1375,9 +1411,12 @@ static void handle_client(wsock_t c)
                sizeof(yes));
 
     /* read headers, then the declared body (POST forms), up to the buffer */
-    char req[4096];
-    int n = 0;
+    static char req[16384];          /* one request at a time (one thread) */
+    int n = 0, complete = 0;
+    time_t t_start = time(NULL);     /* a client trickling bytes must not
+                                        hold the only web thread for hours */
     while (n < (int)sizeof(req) - 1) {
+        if (time(NULL) - t_start > 15) break;
         int r = (int)recv(c, req + n, sizeof(req) - 1 - n, 0);
         if (r <= 0) break;
         n += r; req[n] = 0;
@@ -1386,11 +1425,19 @@ static void handle_client(wsock_t c)
             int hdr = (int)(he - req) + 4;
             const char *cl = http_header(req, "content-length:");
             int clen = cl ? atoi(cl) : 0;
-            if (n - hdr >= clen) break;      /* whole body received */
+            if (clen < 0 || hdr + clen > (int)sizeof(req) - 1) break;
+            if (n - hdr >= clen) { complete = 1; break; }   /* whole body */
         }
     }
     if (n <= 0) { wsock_close(c); return; }
     req[n] = 0;
+    /* a form cut short (Wi-Fi drop, timeout, too large) must never be
+     * applied: "almhi=120.5" arriving as "almhi=12" would be saved */
+    if (!complete) {
+        http_send(c, "400 Bad Request", "text/plain", "incomplete request", 18);
+        wsock_close(c);
+        return;
+    }
 
     char method[8] = "", path[128] = "";
     if (sscanf(req, "%7s %127s", method, path) != 2) {

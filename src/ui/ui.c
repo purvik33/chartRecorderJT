@@ -6,6 +6,7 @@
 #include "config.h"
 #include "users.h"
 #include "export.h"
+#include "logger.h"
 #include <stdio.h>
 #include <time.h>
 #include <math.h>
@@ -540,10 +541,20 @@ static void refresh_timer_cb(lv_timer_t *t)
 {
     LV_UNUSED(t);
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    lv_label_set_text_fmt(lbl_clock, "%02d-%02d-%02d  %02d:%02d:%02d",
-                          tm->tm_mday, tm->tm_mon + 1, tm->tm_year % 100,
-                          tm->tm_hour, tm->tm_min, tm->tm_sec);
+    struct tm tmv = loc_tm(now);
+    struct tm *tm = &tmv;
+    /* a recorder that is not storing, or stamping with a wrong clock, must
+     * say so where the operator looks: the clock blinks the fault in red */
+    const char *fault = storage_fault() ? "STORAGE FAULT"
+                      : clock_suspect() ? "CLOCK FAULT" : NULL;
+    if (fault && (now & 1)) {
+        lv_label_set_text(lbl_clock, fault);
+    } else {
+        lv_label_set_text_fmt(lbl_clock, "%02d-%02d-%02d  %02d:%02d:%02d",
+                              tm->tm_mday, tm->tm_mon + 1, tm->tm_year % 100,
+                              tm->tm_hour, tm->tm_min, tm->tm_sec);
+    }
+    lv_obj_set_style_text_color(lbl_clock, fault ? COL_ALARM_TXT : COL_MUTED, 0);
 
     int act   = alarm_active_count();
     int unack = alarm_unacked_count();

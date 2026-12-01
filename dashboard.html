@@ -42,6 +42,12 @@ header{grid-area:hdr;display:flex;align-items:center;gap:16px;
 .pill.online .dot{background:var(--ok);box-shadow:0 0 6px rgba(65,214,156,.7)}
 .pill.offline{background:rgba(255,107,107,.14);color:var(--alm)}
 .pill.offline .dot{background:var(--alm)}
+/* values older than a few seconds are never shown as live */
+body.stale #dig-grid,body.stale #bar-list{opacity:.35;filter:grayscale(1)}
+#health{display:none;margin:0 0 12px;padding:10px 14px;border-radius:10px;
+  background:rgba(255,107,107,.14);color:var(--alm);font-weight:600;
+  border:1px solid rgba(255,107,107,.45)}
+#health.show{display:block}
 .pill.alm-pill{background:rgba(255,107,107,.16);color:var(--alm)}
 .pill.alm-pill.clear{background:rgba(143,163,184,.14);color:var(--mut)}
 #clk{font-size:15px;font-weight:600;color:var(--ink);min-width:74px;
@@ -422,6 +428,7 @@ td .st.clr{background:rgba(65,214,156,.14);color:var(--ok)}
   <div id="scrim"></div>
 
   <main>
+  <div id="health" role="alert"></div>
     <!-- DIGITAL -->
     <section class="screen active" id="s-digital">
       <div class="scr-head"><h2>Digital</h2>
@@ -591,14 +598,16 @@ function closeNav(){$("nav").classList.remove("open");$("scrim").classList.remov
 /* ============================================================
    LIVE POLL (every 2s) — updates header + Digital + Bar in place
    ============================================================ */
+let liveOk=0, liveTime="";     /* when the last good reading arrived */
 async function live(){
+  const ac=new AbortController(), to=setTimeout(()=>ac.abort(),4000);
   try{
-    const r=await fetch("/api/live");
+    const r=await fetch("/api/live",{signal:ac.signal,cache:"no-store"});
     if(!r.ok)throw 0;
     const j=await r.json();
     // backend fields: lo/hi = alarm setpoints, rlo/rhi = channel range.
     // bar/polar scale to the range; alarm markers use the setpoints.
-    LIVE=j;
+    LIVE=j; liveOk=Date.now(); liveTime=j.time||"";
     if(nCh!==j.ch.length){nCh=j.ch.length;buildDigital(nCh);buildBar(nCh);
       selBuilt=false;buildSelectors(j.ch);}   /* rebuild trend/polar lists too */
     updateHeader(j);
@@ -609,8 +618,27 @@ async function live(){
     $("clk").textContent="offline";
     $("p-link").className="pill offline";
     $("p-link").innerHTML="<span class='dot'></span>NO LINK";
-  }
+  }finally{clearTimeout(to);}
+  updateHealth();
 }
+/* the page must never present old numbers as the current process state */
+function updateHealth(){
+  const stale=!liveOk||Date.now()-liveOk>5000;
+  document.body.classList.toggle("stale",stale);
+  const msg=[];
+  if(stale)msg.push(liveOk?`CONNECTION LOST - values shown are from ${liveTime}, not live`
+                          :"CONNECTION LOST - no data from the recorder");
+  else if(LIVE){
+    if(LIVE.storage===0)msg.push("STORAGE FAULT - the recorder cannot write its records. Check the storage card.");
+    if(LIVE.clock===0)msg.push("CLOCK FAULT - recorder time is behind its last stored record. Set the date and time / time server.");
+  }
+  const h=$("health");
+  h.textContent=msg.join("  |  ");
+  h.classList.toggle("show",msg.length>0);
+}
+/* poll again 1 s after the previous answer: requests never pile up on a
+   slow link the way a fixed setInterval does */
+async function livePoll(){await live();setTimeout(livePoll,1000);}
 
 function updateHeader(j){
   $("clk").textContent=j.time||"--:--:--";
@@ -1047,13 +1075,17 @@ async function loadAlarms(){
   $("alm-sub").innerHTML=rng+
     ((inclToday&&almView!=="event")?` &middot; ${active} active now`:"");
   const body=$("alm-body");
+  let almFail=0;
+  const failNote=()=>`<div class="cfg-msg err" style="margin-bottom:10px">`+
+    `${almFail} day file(s) could not be read (connection problem) - the list below `+
+    `may be incomplete. Press Refresh to try again.</div>`;
 
   if(almView==="alarm"){
     // reconstruct one record per alarm episode
     let hdr=null; const rows=[];
     for(const d of days){
       let txt=null;
-      try{const r=await fetch(`/logs/alarms-${d}.csv`);if(r.ok)txt=await r.text();}catch(e){}
+      try{const r=await fetch(`/logs/alarms-${d}.csv`);if(r.ok)txt=await r.text();else if(r.status!==404)almFail++;}catch(e){almFail++;}
       if(!txt)continue;
       const lines=txt.trim().split("\n").filter(l=>l.length);
       if(lines.length<=1)continue;
@@ -1062,17 +1094,19 @@ async function loadAlarms(){
     }
     almRecs=hdr?buildAlarmRecords(rows,hdr):[];
     if(!almRecs.length){
-      body.innerHTML=`<div class="empty"><div class="big">&#10003;</div>`+
+      body.innerHTML=almFail?failNote():`<div class="empty"><div class="big">&#10003;</div>`+
         `No alarms in the selected range.</div>`;return;
     }
-    almPage=0; renderAlarms(); return;
+    almPage=0; renderAlarms();
+    if(almFail)body.insertAdjacentHTML("afterbegin",failNote());
+    return;
   }
 
   // "event" or "both": a chronological log (newest first)
   const log=[];
   for(const d of days){            // system event audit trail
     let txt=null;
-    try{const r=await fetch(`/logs/events-${d}.csv`);if(r.ok)txt=await r.text();}catch(e){}
+    try{const r=await fetch(`/logs/events-${d}.csv`);if(r.ok)txt=await r.text();else if(r.status!==404)almFail++;}catch(e){almFail++;}
     if(!txt)continue;
     for(const l of txt.trim().split("\n")){
       if(!l||/^timestamp/i.test(l))continue;
@@ -1086,7 +1120,7 @@ async function loadAlarms(){
   if(almView==="both"){            // interleave alarm SET/CLEAR/ACK rows
     for(const d of days){
       let txt=null;
-      try{const r=await fetch(`/logs/alarms-${d}.csv`);if(r.ok)txt=await r.text();}catch(e){}
+      try{const r=await fetch(`/logs/alarms-${d}.csv`);if(r.ok)txt=await r.text();else if(r.status!==404)almFail++;}catch(e){almFail++;}
       if(!txt)continue;
       const lines=txt.trim().split("\n").filter(l=>l.length);
       if(lines.length<=1)continue;
@@ -1108,12 +1142,13 @@ async function loadAlarms(){
     }
   }
   if(!log.length){
-    body.innerHTML=`<div class="empty"><div class="big">&#128196;</div>`+
+    body.innerHTML=almFail?failNote():`<div class="empty"><div class="big">&#128196;</div>`+
       (almView==="event"?`No events in the selected range.`
                         :`No alarms or events in the selected range.`)+`</div>`;return;
   }
   log.sort((a,b)=>String(a.ts)<String(b.ts)?1:-1);   // newest first
   almLog=log; almPage=0; renderAlarms();
+  if(almFail)body.insertAdjacentHTML("afterbegin",failNote());
 }
 /* Reconstruct one record per alarm episode (SET..CLEAR) from the raw event
    rows - the same lifecycle the recorder's History shows, so both agree.
@@ -1941,7 +1976,7 @@ $("trend-day").value=$("trend-day").value||today();
 $("polar-day").value=$("polar-day").value||today();
 ensureDays();   // fetch available days -> sets min/max limits on the date pickers
 live();
-setInterval(live,1000);            // auto-refresh header/digital/bar every second
+livePoll();                         // auto-refresh header/digital/bar every second
 tickPolarClock();
 setInterval(tickPolarClock,1000);
 // pull newly-logged samples into the polar dial while it is visible (today only)

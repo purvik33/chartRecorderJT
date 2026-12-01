@@ -107,7 +107,7 @@ static int cur_wsec(void)
 static time_t day_start_for(int off)
 {
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
     tm.tm_isdst = -1;
     return mktime(&tm) - (time_t)off * 86400;
@@ -116,7 +116,7 @@ static time_t day_start_for(int off)
 static int now_sod(void)
 {
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     return tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
 }
 
@@ -312,7 +312,7 @@ static void load_day(void)
     if (day_off == 0) {
         lv_label_set_text(lbl_date, "Today");
     } else {
-        struct tm dt = *localtime(&ds);
+        struct tm dt = loc_tm(ds);
         lv_label_set_text_fmt(lbl_date, "%04d-%02d-%02d",
                               dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
     }

@@ -37,7 +37,7 @@ static bool built;
 static time_t today_start(void)
 {
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
     tm.tm_isdst = -1;
     return mktime(&tm);
@@ -139,7 +139,7 @@ static void draw_chart(void)
     /* current time marker (the "pen" position) - today only */
     if (p_day_off == 0) {
         time_t now = time(NULL);
-        struct tm tm = *localtime(&now);
+        struct tm tm = loc_tm(now);
         int sod = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
         float ang = ((float)sod / 86400.0f) * 2.0f * 3.1415926f
                     - 3.1415926f / 2.0f;
@@ -191,10 +191,10 @@ static void load_day(void)
     }
     data_unlock();
 
-    struct tm dt = *localtime(&ds);
+    struct tm dt = loc_tm(ds);
     if (p_day_off == 0) {
         time_t now = time(NULL);
-        struct tm tm = *localtime(&now);
+        struct tm tm = loc_tm(now);
         lv_label_set_text_fmt(lbl_date, "Today %02d-%02d-%04d",
                               tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900);
         lv_label_set_text_fmt(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
@@ -411,7 +411,7 @@ void scr_polar_refresh(void)
 
     /* Cheap, every tick: just the hub clock text. No canvas work. */
     time_t now = time(NULL);
-    struct tm tm = *localtime(&now);
+    struct tm tm = loc_tm(now);
     lv_label_set_text_fmt(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
 
     /* Heavy path - re-read the day, fold in live samples, recompute stats and
