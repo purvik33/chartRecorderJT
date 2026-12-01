@@ -2316,7 +2316,8 @@ static void cal_pick(void)
         cal_status(m, 0);
     } else if (r == CAL_E_OFF) {
         snprintf(m, sizeof(m), "CH%d is switched off. Set its input type in"
-                 " Card inputs first, then calibrate.", cal.ch + 1);
+                 " Factory settings > Card configuration first, then"
+                 " calibrate.", cal.ch + 1);
         cal_status(m, -1);
 #ifndef RECORDER_SIM
     } else if (g_cfg.source != SRC_MODBUS) {
