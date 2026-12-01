@@ -102,8 +102,11 @@ static void dd_dirty_cb(lv_event_t *e)
     save_mark_dirty();
 }
 
+static int save_keep_dirty;   /* the save just attempted did NOT succeed */
+
 static void save_clean_cb(lv_event_t *e)
 {
+    if (save_keep_dirty) { save_keep_dirty = 0; save_set_dirty(1); return; }
     LV_UNUSED(e);
     save_set_dirty(0);
 }
@@ -135,12 +138,27 @@ static void show_svc_list(void);
 static void show_disp_list(void);
 static void show_net_list(void);
 
+/* 1 when the service pages can talk to input cards. On the recorder that
+ * needs the Card link; the PC simulator has simulated cards in demo mode. */
+static int cards_live(void)
+{
+#ifdef RECORDER_SIM
+    return 1;
+#else
+    return g_cfg.source == SRC_MODBUS;
+#endif
+}
+
 /* form field handles */
 static lv_obj_t *dd_itype, *sw_chon, *ta_tag, *ta_unit, *ta_lo, *ta_hi,
                 *ta_ahi, *ta_alo, *ta_offset, *ta_uzero, *ta_uspan, *dd_dec, *lbl_chres;
 static lv_obj_t *btn_cardtab[GROUP_COUNT], *btn_chtab[CH_PER_GROUP];
 static lv_obj_t *row_uzero, *row_uspan, *row_dec;
 static int sel_card, sel_ch;   /* channel setup tab selection */
+/* what the channel form read from the card when it was opened */
+static int chform_card_type;   /* input type on the card, -1 = not read */
+static int chform_type_touch;  /* operator changed type / on-off        */
+static int chform_zs_ok, chform_uz, chform_us;   /* zero / span as read */
 static lv_obj_t *dd_src, *ta_port, *dd_baud, *dd_cards, *ta_slave,
                 *ta_regbase, *dd_func, *dd_fmt, *dd_order, *dd_poll, *lbl_commres;
 static lv_obj_t *dd_interval, *dd_retention;
@@ -444,34 +462,48 @@ static void channel_form_load(int ch)
     }
     data_unlock();
 
-    /* current input type and scaling come from the card itself */
+    /* current input type and scaling come from the card itself. What was
+     * read is remembered: a value that could NOT be read must never be
+     * written back on Save (it would be whatever the form showed before). */
     lv_label_set_text(lbl_chres, "");
-    if (g_cfg.source == SRC_MODBUS && ch < g_cfg.cards * CH_PER_GROUP) {
+    chform_card_type  = -1;
+    chform_type_touch = 0;
+    chform_zs_ok      = 0;
+    if (cards_live() && ch < g_cfg.cards * CH_PER_GROUP) {
         uint16_t ty, uz, us;
         int card = ch / CH_PER_GROUP;
         int cch  = ch % CH_PER_GROUP;
         int slave = g_cfg.slave_base + card;
         if (mb_service_read(slave, 3, REG_TYPE + cch, 1, &ty) == 0 &&
             ty < 20) {
+            chform_card_type = (int)ty;
             if (ty == 0) {
                 lv_obj_remove_state(sw_chon, LV_STATE_CHECKED);
             } else {
                 lv_obj_add_state(sw_chon, LV_STATE_CHECKED);
                 lv_dropdown_set_selected(dd_itype, ty - 1);
             }
-        } else {
-            lv_label_set_text(lbl_chres, "Card not responding -"
-                                         " input type not read");
+            char b[16];
+            if (mb_service_read(slave, 3, REG_USER_ZERO + cch, 1, &uz) == 0 &&
+                mb_service_read(slave, 3, REG_USER_SPAN + cch, 1, &us) == 0) {
+                chform_zs_ok = 1;
+                chform_uz = (int16_t)uz;
+                chform_us = (int16_t)us;
+                snprintf(b, sizeof(b), "%d", (int16_t)uz);
+                lv_textarea_set_text(ta_uzero, b);
+                snprintf(b, sizeof(b), "%d", (int16_t)us);
+                lv_textarea_set_text(ta_uspan, b);
+            }
+        }
+        if (chform_card_type < 0 || !chform_zs_ok) {
+            /* show nothing rather than the previous channel's values */
+            if (!chform_zs_ok) {
+                lv_textarea_set_text(ta_uzero, "");
+                lv_textarea_set_text(ta_uspan, "");
+            }
+            lv_label_set_text(lbl_chres, "Card not responding - input type"
+                                         " and scaling not read");
             lv_obj_set_style_text_color(lbl_chres, COL_ALARM_TXT, 0);
-        }
-        char b[16];
-        if (mb_service_read(slave, 3, REG_USER_ZERO + cch, 1, &uz) == 0) {
-            snprintf(b, sizeof(b), "%d", (int16_t)uz);
-            lv_textarea_set_text(ta_uzero, b);
-        }
-        if (mb_service_read(slave, 3, REG_USER_SPAN + cch, 1, &us) == 0) {
-            snprintf(b, sizeof(b), "%d", (int16_t)us);
-            lv_textarea_set_text(ta_uspan, b);
         }
     }
     chform_update_visibility();
@@ -479,9 +511,17 @@ static void channel_form_load(int ch)
     save_set_dirty(0);    /* freshly loaded channel = nothing unsaved */
 }
 
+/* the operator changed the input type or the channel on/off switch */
+static void chform_type_touch_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (!form_loading) chform_type_touch = 1;
+}
+
 static void itype_change_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
+    if (!form_loading) chform_type_touch = 1;
     int t = (int)lv_dropdown_get_selected(dd_itype) + 1;
     float lo, hi;
     const char *unit;
@@ -493,10 +533,105 @@ static void itype_change_cb(lv_event_t *e)
     chform_apply_dec();   /* show range/alarm with this type's decimals */
 }
 
+/* parse a whole-number field; 0 when it is empty or not a number */
+static int chform_int(lv_obj_t *ta, int *out)
+{
+    const char *s = lv_textarea_get_text(ta);
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    while (end && *end == ' ') end++;
+    if (!s[0] || end == s || (end && *end) || v < -32768 || v > 32767)
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static void ch_save_fail(const char *msg)
+{
+    lv_label_set_text(lbl_chres, msg);
+    lv_obj_set_style_text_color(lbl_chres, COL_ALARM_TXT, 0);
+    ui_toast(msg, 1);
+    save_keep_dirty = 1;      /* still unsaved: Save can be pressed again */
+}
+
 static void ch_save_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     int ch = sel_card * CH_PER_GROUP + sel_ch;
+    int on_card = (cards_live() && ch < g_cfg.cards * CH_PER_GROUP);
+    int card  = ch / CH_PER_GROUP;
+    int cch   = ch % CH_PER_GROUP;
+    int slave = g_cfg.slave_base + card;
+    int ty    = chform_type();       /* 0 when the channel is switched OFF */
+    int lin_t = (ty >= 12 && ty <= 19);
+    /* the type shown is meaningful only if it was read from the card or the
+     * operator picked it; otherwise it is left alone everywhere */
+    int type_known = !on_card || chform_card_type >= 0 || chform_type_touch;
+    int uz = 0, us = 0;
+    int zs_given = chform_int(ta_uzero, &uz) && chform_int(ta_uspan, &us);
+    int card_done = 0;               /* something was written to the card */
+
+    /* ---- the card first: nothing is saved on the recorder for a type the
+     * card did not take, so the two can never disagree ---- */
+    if (on_card && type_known) {
+        int need_type = (ty != chform_card_type);
+        int need_zs   = lin_t && zs_given &&
+                        (need_type || !chform_zs_ok ||
+                         uz != chform_uz || us != chform_us);
+        if (lin_t && !zs_given && (need_type || chform_type_touch)) {
+            ch_save_fail("Not saved: enter the zero and span counts"
+                         " (whole numbers, -32768 to 32767).");
+            return;
+        }
+        if (need_type) {
+            int rc = mb_service_write_verify(slave, REG_TYPE + cch,
+                                             (uint16_t)ty);
+            if (rc != 0) {
+                event_log("CONFIG", "CH%d input type %s NOT set: card %d %s",
+                          ch + 1, ty ? mb_type_name((unsigned)ty) : "OFF",
+                          card + 1,
+                          rc == -2 ? "refused it" : "did not answer");
+                ch_save_fail(rc == -2
+                    ? "Not saved: the card refused this input type."
+                    : "Not saved: the card did not answer. Check the Card"
+                      " link and press Save again.");
+                /* what is on the card now? (the write may have arrived) */
+                uint16_t now;
+                if (mb_service_read(slave, 3, REG_TYPE + cch, 1, &now) == 0
+                    && now < 20)
+                    chform_card_type = (int)now;
+                else
+                    chform_card_type = -1;
+                comm_refresh_types(card);
+                return;
+            }
+            chform_card_type = ty;
+            chform_zs_ok = 0;        /* the card reloaded its default range */
+            card_done = 1;
+        }
+        if (need_zs) {
+            /* user zero/span scale the card's output counts - only
+             * meaningful for linear inputs (mA / V / mV / ohms) */
+            if (mb_service_write_verify(slave, REG_USER_ZERO + cch,
+                                        (uint16_t)(int16_t)uz) != 0 ||
+                mb_service_write_verify(slave, REG_USER_SPAN + cch,
+                                        (uint16_t)(int16_t)us) != 0) {
+                event_log("CONFIG", "CH%d zero/span NOT set: card %d did"
+                          " not answer", ch + 1, card + 1);
+                ch_save_fail("Not saved: the card did not take the zero /"
+                             " span. Check the Card link and press Save"
+                             " again.");
+                comm_refresh_types(card);
+                return;
+            }
+            chform_zs_ok = 1;
+            chform_uz = uz;
+            chform_us = us;
+            card_done = 1;
+        }
+        if (card_done) comm_refresh_types(card);
+    }
+
     data_lock();
     channel_t *c = &g_ch[ch];
     strncpy(c->tag,  lv_textarea_get_text(ta_tag),  sizeof(c->tag) - 1);
@@ -509,60 +644,41 @@ static void ch_save_cb(lv_event_t *e)
     /* linear input types (12-19) are scaled from ADC counts to [lo,hi] by
      * the recorder; the user zero/span are the count endpoints. RTD/TC
      * (1-11) come pre-calculated from the card, so no scaling. */
-    {
-        int ity = chform_type();
-        c->lin = (ity >= 12 && ity <= 19) ? 1 : 0;
+    if (type_known) {
+        c->lin = lin_t;
         if (c->lin) {
-            c->cnt_lo = (float)atof(lv_textarea_get_text(ta_uzero));
-            c->cnt_hi = (float)atof(lv_textarea_get_text(ta_uspan));
+            if (zs_given) { c->cnt_lo = (float)uz; c->cnt_hi = (float)us; }
             c->decimals = (int)lv_dropdown_get_selected(dd_dec);
         }
     }
     data_unlock();
     config_save();
-    event_log("CONFIG", "CH%d setup saved (%s)", ch + 1,
-              chform_type() == 0 ? "OFF"
-                                 : mb_type_name((unsigned)chform_type()));
+    save_set_dirty(0);
 
-    /* write input type (and scaling for linear types) to the AI card */
-    if (g_cfg.source == SRC_MODBUS && ch < g_cfg.cards * CH_PER_GROUP) {
-        int card  = ch / CH_PER_GROUP;
-        int cch   = ch % CH_PER_GROUP;
-        int slave = g_cfg.slave_base + card;
-        int ty    = chform_type();   /* 0 when channel switched OFF */
-
-        int ok = (mb_service_write(slave, REG_TYPE + cch,
-                                   (uint16_t)ty) == 0);
-
-        /* user zero/span scale the card's output counts - only
-         * meaningful for linear inputs (mA / V / mV / ohms) */
-        if (ok && ty >= 12 && ty <= 19) {
-            int uz = atoi(lv_textarea_get_text(ta_uzero));
-            int us = atoi(lv_textarea_get_text(ta_uspan));
-            ok = (mb_service_write(slave, REG_USER_ZERO + cch,
-                                   (uint16_t)(int16_t)uz) == 0)
-              && (mb_service_write(slave, REG_USER_SPAN + cch,
-                                   (uint16_t)(int16_t)us) == 0);
-        }
-
-        if (ok) {
-            comm_refresh_types(card);
-            lv_label_set_text_fmt(lbl_chres,
-                ty == 0 ? "Saved - card CH%d switched OFF%s"
-                        : "Saved - card CH%d set to %s%s (verified)",
-                cch + 1,
-                ty == 0 ? "" : mb_type_name((unsigned)ty),
-                (ty >= 12 && ty <= 19) ? " with zero/span" : "");
-            lv_obj_set_style_text_color(lbl_chres, COL_ACCENT, 0);
-        } else {
-            lv_label_set_text(lbl_chres,
-                "Saved on recorder, but card write FAILED");
-            lv_obj_set_style_text_color(lbl_chres, COL_ALARM_TXT, 0);
-        }
-    } else {
-        lv_label_set_text(lbl_chres, "Saved");
-        lv_obj_set_style_text_color(lbl_chres, COL_ACCENT, 0);
+    if (!type_known) {
+        /* the card never told us its type and the operator did not pick
+         * one: tag / range / alarms are saved, the input type is untouched */
+        event_log("CONFIG", "CH%d setup saved; input type left unchanged"
+                  " (card %d not answering)", ch + 1, card + 1);
+        lv_label_set_text(lbl_chres, "Saved on the recorder. Input type NOT"
+            " changed: the card is not answering.");
+        lv_obj_set_style_text_color(lbl_chres, COL_ALARM_TXT, 0);
+        return;
     }
+    event_log("CONFIG", "CH%d setup saved (%s%s)", ch + 1,
+              ty == 0 ? "OFF" : mb_type_name((unsigned)ty),
+              !on_card ? "" : card_done ? "; written to the card and read back"
+                                        : "; card already set");
+    if (on_card)
+        lv_label_set_text_fmt(lbl_chres,
+            ty == 0 ? "Saved - card CH%d switched OFF%s"
+                    : "Saved - card CH%d is %s%s (read back from the card)",
+            cch + 1,
+            ty == 0 ? "" : mb_type_name((unsigned)ty),
+            (lin_t && chform_zs_ok) ? " with zero/span" : "");
+    else
+        lv_label_set_text(lbl_chres, "Saved");
+    lv_obj_set_style_text_color(lbl_chres, COL_ACCENT, 0);
 }
 
 /* number of card tabs to show: only fitted cards */
@@ -731,6 +847,8 @@ static void build_channel_form(void)
                               LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw_chon, dd_dirty_cb, LV_EVENT_VALUE_CHANGED,
                         NULL);
+    lv_obj_add_event_cb(sw_chon, chform_type_touch_cb,
+                        LV_EVENT_VALUE_CHANGED, NULL);
 
     ta_tag  = form_ta(form_row("Tag"), NULL);
     ta_unit = form_ta(form_row("Unit"), NULL);
@@ -1887,6 +2005,13 @@ static void cfg_val_text(int16_t raw, char *out, int n)
     else                   snprintf(out, n, "%.1f", (double)raw / 10.0);
 }
 
+/* the types last READ from the card shown on the page: only a type the
+ * operator changed from these is ever written, and nothing is written until
+ * a read has succeeded (the lists would otherwise still show "Skip" and
+ * switch all eight channels off) */
+static int      cfg_read_card = -1;
+static uint16_t cfg_read_types[8];
+
 static void cardcfg_read_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
@@ -1895,16 +2020,24 @@ static void cardcfg_read_cb(lv_event_t *e)
 
     uint16_t types[8], vals[9];
     int t_ok = (mb_service_read(slave, 3, REG_TYPE, 8, types) == 0);
-    int v_ok = (mb_service_read(slave, 4, REG_PV, 9, vals) == 0);
+    int v_ok = t_ok && (mb_service_read(slave, 4, REG_PV, 9, vals) == 0);
 
-    if (!t_ok && !v_ok) {
-        lv_label_set_text_fmt(lbl_cfgres, "Card %d (slave %d): no response",
-                              card + 1, slave);
+    cfg_read_card = -1;
+    if (!t_ok) {
+        lv_label_set_text_fmt(lbl_cfgres, "Card %d (slave %d): no response -"
+                              " input types NOT read", card + 1, slave);
         lv_obj_set_style_text_color(lbl_cfgres, COL_ALARM_TXT, 0);
+        for (int c = 0; c < 8; c++) {
+            lv_label_set_text(lbl_cfgval[c], "-");
+            lv_dropdown_set_text(dd_cfgtype[c], "not read");
+        }
         return;
     }
+    cfg_read_card = card;
     for (int c = 0; c < 8; c++) {
-        if (t_ok && types[c] < 20)
+        cfg_read_types[c] = types[c];
+        lv_dropdown_set_text(dd_cfgtype[c], NULL);    /* show the selection */
+        if (types[c] < 20)
             lv_dropdown_set_selected(dd_cfgtype[c], types[c]);
         if (v_ok) {
             char v[16];
@@ -1926,21 +2059,61 @@ static void cardcfg_write_cb(lv_event_t *e)
     int card  = (int)lv_dropdown_get_selected(dd_cfg_card);
     int slave = g_cfg.slave_base + card;
 
-    int fails = 0;
+    if (cfg_read_card != card) {
+        lv_label_set_text(lbl_cfgres, "Nothing written: the card's input"
+                          " types have not been read. Press Read card first.");
+        lv_obj_set_style_text_color(lbl_cfgres, COL_ALARM_TXT, 0);
+        return;
+    }
+
+    int changed = 0, fails = 0;
+    char done[160];
+    int  dl = 0;
+    done[0] = 0;
     for (int c = 0; c < 8; c++) {
         uint16_t ty = (uint16_t)lv_dropdown_get_selected(dd_cfgtype[c]);
-        if (mb_service_write(slave, REG_TYPE + c, ty) != 0) fails++;
+        if (ty == cfg_read_types[c]) continue;        /* not changed */
+        changed++;
+        if (mb_service_write_verify(slave, REG_TYPE + c, ty) != 0) {
+            fails++;
+            event_log("CONFIG", "Card %d CH%d input type %s NOT set (card"
+                      " did not confirm)", card + 1, c + 1,
+                      mb_type_name(ty));
+            continue;
+        }
+        event_log("CONFIG", "Card %d CH%d input type %s -> %s (read back)",
+                  card + 1, c + 1, mb_type_name(cfg_read_types[c]),
+                  mb_type_name(ty));
+        if (dl < (int)sizeof(done) - 1)
+            dl += snprintf(done + dl, sizeof(done) - (size_t)dl, "%sCH%d",
+                           dl ? ", " : "", c + 1);
+    }
+    if (changed == 0) {
+        lv_label_set_text(lbl_cfgres, "No input type was changed - nothing"
+                          " to write");
+        lv_obj_set_style_text_color(lbl_cfgres, COL_MUTED, 0);
+        return;
     }
     comm_refresh_types(card);
-    event_log("CONFIG", "Card %d input types written (%d ok)",
-              card + 1, 8 - fails);
+    cardcfg_read_cb(NULL);            /* show what the card holds now */
     if (fails == 0) {
-        lv_label_set_text(lbl_cfgres, "All 8 input types written (verified)");
+        lv_label_set_text_fmt(lbl_cfgres, "Written and read back: %s", done);
         lv_obj_set_style_text_color(lbl_cfgres, COL_ACCENT, 0);
     } else {
-        lv_label_set_text_fmt(lbl_cfgres, "%d of 8 writes failed", fails);
+        lv_label_set_text_fmt(lbl_cfgres, "%d of %d NOT set - the card did"
+                              " not confirm. The lists show what the card"
+                              " holds now.", fails, changed);
         lv_obj_set_style_text_color(lbl_cfgres, COL_ALARM_TXT, 0);
+        ui_toast("Card configuration: some input types were NOT set", 1);
     }
+}
+
+/* another card picked: show that card's types at once */
+static void cardcfg_card_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    cfg_read_card = -1;
+    cardcfg_read_cb(NULL);
 }
 
 static void build_cardcfg_form(void)
@@ -1960,6 +2133,9 @@ static void build_cardcfg_form(void)
                          mb_type_name(t), t < 19 ? "\n" : "");
 
     dd_cfg_card = form_dd(form_row("Card"), cards_opt, 0);
+    lv_obj_add_event_cb(dd_cfg_card, cardcfg_card_cb, LV_EVENT_VALUE_CHANGED,
+                        NULL);
+    cfg_read_card = -1;
 
     for (int c = 0; c < 8; c++) {
         char rn[8];
@@ -1995,7 +2171,7 @@ static void build_cardcfg_form(void)
     lv_obj_set_style_text_font(lbl_cfgres, &font_units_14, 0);
     lv_obj_set_style_text_color(lbl_cfgres, COL_MUTED, 0);
 
-    if (g_cfg.source == SRC_MODBUS) cardcfg_read_cb(NULL);
+    if (cards_live()) cardcfg_read_cb(NULL);
 }
 
 static void reg_read_cb(lv_event_t *e)
@@ -4458,6 +4634,54 @@ void scr_menu_debug(const char *cmd)
     if (!strcmp(cmd, "cal")) {
         page_open(svc_icons[S_CAL], svc_names[S_CAL], 1);
         build_cal_form();
+        return;
+    }
+    /* channel setup and card configuration pages */
+    if (!strcmp(cmd, "chform")) {
+        page_open(main_icons[M_CHANNEL], main_names[M_CHANNEL], 0);
+        build_channel_form();
+        return;
+    }
+    if (!strcmp(cmd, "cardcfg")) {
+        page_open(svc_icons[S_CARDCFG], svc_names[S_CARDCFG], 1);
+        build_cardcfg_form();
+        return;
+    }
+    if (sscanf(cmd, "fail %d", &n) == 1) { card_sim_fail(n); return; }
+    if (!strcmp(cmd, "dump")) {
+        uint16_t r[8];
+        card_sim_read(0, 3, REG_TYPE, 8, r);
+        printf("TYPES %d %d %d %d %d %d %d %d\n", r[0], r[1], r[2], r[3],
+               r[4], r[5], r[6], r[7]);
+        card_sim_read(0, 3, REG_USER_ZERO, 4, r);
+        card_sim_read(0, 3, REG_USER_SPAN, 4, r + 4);
+        printf("ZERO %d %d %d %d SPAN %d %d %d %d\n", r[0], r[1], r[2], r[3],
+               r[4], r[5], r[6], r[7]);
+        fflush(stdout);
+        return;
+    }
+    if (sscanf(cmd, "chsel %d", &n) == 1) {
+        lv_obj_send_event(btn_chtab[n - 1], LV_EVENT_CLICKED, NULL);
+        return;
+    }
+    if (sscanf(cmd, "itype %d", &n) == 1) {
+        lv_dropdown_set_selected(dd_itype, (uint32_t)(n - 1));
+        lv_obj_send_event(dd_itype, LV_EVENT_VALUE_CHANGED, NULL);
+        return;
+    }
+    if (!strcmp(cmd, "save")) {
+        lv_obj_send_event(save_btn, LV_EVENT_CLICKED, NULL);
+        lv_obj_scroll_to_view_recursive(lbl_chres, LV_ANIM_OFF);
+        return;
+    }
+    if (sscanf(cmd, "cfgtype %d %d", &n, &t) == 2) {
+        lv_dropdown_set_selected(dd_cfgtype[n - 1], (uint32_t)t);
+        return;
+    }
+    if (!strcmp(cmd, "cfgread"))  { cardcfg_read_cb(NULL);  return; }
+    if (!strcmp(cmd, "cfgwrite")) {
+        cardcfg_write_cb(NULL);
+        lv_obj_scroll_to_view_recursive(lbl_cfgres, LV_ANIM_OFF);
         return;
     }
     if (!cal_page) return;

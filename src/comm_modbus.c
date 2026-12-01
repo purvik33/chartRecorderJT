@@ -274,17 +274,46 @@ static int mb_write_reg(serial_t h, int slave, int addr, uint16_t val)
     return 0;
 }
 
+/* Cards the poll loop currently counts as not responding. The service API
+ * does not retry towards those, so a settings page does not freeze the
+ * screen for several time-outs per register when a card is unplugged. */
+#define MB_MAX_CARDS 5
+static volatile unsigned char card_silent[MB_MAX_CARDS];
+
+/* A single frame is lost now and then on a healthy RS-485 link (the poll
+ * loop measured a few per cent before it got its own retries). A settings
+ * write that is sent once would then be dropped - "I set the input type but
+ * it did not change". So every service transaction is tried up to three
+ * times. FC06 writes are plain "set register" commands: repeating one that
+ * did arrive (lost reply) sets the same value again. */
+#define MB_SVC_TRIES 3
+
+static int svc_tries(int slave)
+{
+    int card = slave - g_cfg.slave_base;
+    if (card >= 0 && card < MB_MAX_CARDS && card_silent[card]) return 1;
+    return MB_SVC_TRIES;
+}
+
 int mb_service_read(int slave, int fc, int addr, int n, uint16_t *out)
 {
 #ifdef RECORDER_SIM
     /* PC simulator in demo mode: the service pages talk to a simulated card */
-    if (g_cfg.source != SRC_MODBUS)
-        return card_sim_read(slave - g_cfg.slave_base, fc, addr, n, out);
+    if (g_cfg.source != SRC_MODBUS) {
+        int r = -1;
+        for (int t = 0; t < MB_SVC_TRIES && r != 0; t++)
+            r = card_sim_read(slave - g_cfg.slave_base, fc, addr, n, out);
+        return r;
+    }
 #endif
     if (g_cfg.source != SRC_MODBUS || n < 1 || n > 32) return -1;
+    int tries = svc_tries(slave), rc = -1;
     pthread_mutex_lock(&bus_mtx);
-    int rc = (bus == SERIAL_BAD) ? -1
-             : mb_read_regs(bus, slave, fc, addr, n, out);
+    for (int t = 0; t < tries && rc != 0; t++) {
+        if (bus == SERIAL_BAD) break;
+        if (t) msleep(5);                    /* bus turnaround before a retry */
+        rc = mb_read_regs(bus, slave, fc, addr, n, out);
+    }
     pthread_mutex_unlock(&bus_mtx);
     return rc;
 }
@@ -292,15 +321,35 @@ int mb_service_read(int slave, int fc, int addr, int n, uint16_t *out)
 int mb_service_write(int slave, int addr, uint16_t val)
 {
 #ifdef RECORDER_SIM
-    if (g_cfg.source != SRC_MODBUS)
-        return card_sim_write(slave - g_cfg.slave_base, addr, val);
+    if (g_cfg.source != SRC_MODBUS) {
+        int r = -1;
+        for (int t = 0; t < MB_SVC_TRIES && r != 0; t++)
+            r = card_sim_write(slave - g_cfg.slave_base, addr, val);
+        return r;
+    }
 #endif
     if (g_cfg.source != SRC_MODBUS) return -1;
+    int tries = svc_tries(slave), rc = -1;
     pthread_mutex_lock(&bus_mtx);
-    int rc = (bus == SERIAL_BAD) ? -1
-             : mb_write_reg(bus, slave, addr, val);
+    for (int t = 0; t < tries && rc != 0; t++) {
+        if (bus == SERIAL_BAD) break;
+        if (t) msleep(5);
+        rc = mb_write_reg(bus, slave, addr, val);
+    }
     pthread_mutex_unlock(&bus_mtx);
     return rc;
+}
+
+/* write a holding register and read it back: 0 only when the card really
+ * holds the value. -1 = the card did not acknowledge the write, -2 = it
+ * acknowledged but reads back something else (value refused), -3 = written
+ * but the read-back failed (state unknown). */
+int mb_service_write_verify(int slave, int addr, uint16_t val)
+{
+    uint16_t back;
+    if (mb_service_write(slave, addr, val) != 0) return -1;
+    if (mb_service_read(slave, 3, addr, 1, &back) != 0) return -3;
+    return back == val ? 0 : -2;
 }
 
 /* Bus-wide baud change. Sequence per iAI_U8 firmware: the card replies
@@ -492,6 +541,7 @@ void *comm_modbus_thread(void *arg)
     (void)arg;
     int card_fail[5] = { 0 };   /* consecutive failed cycles, per card */
     int card_down[5] = { 0 };   /* 1 once logged as not-responding (edge) */
+    int first_ok[5]  = { 0 };   /* types read since the card first answered */
 
     while (1) {
         serial_t cur;
@@ -580,6 +630,7 @@ void *comm_modbus_thread(void *arg)
                     /* audit the monitoring gap: a single card can fail while
                      * the bus (any_ok) still looks up, so this per-card edge
                      * is the only record that CH n..n+7 went unmonitored */
+                    if (card < MB_MAX_CARDS) card_silent[card] = 1;
                     if (!card_down[card]) {
                         card_down[card] = 1;
                         event_log("COMM", "Card %d (slave %d) not responding"
@@ -592,6 +643,7 @@ void *comm_modbus_thread(void *arg)
                 if (card < g_cfg.cards - 1) msleep(3);
                 continue;
             }
+            int came_back = card_down[card] || !first_ok[card];
             if (card_down[card]) {
                 card_down[card] = 0;
                 event_log("COMM", "Card %d (slave %d) responding again"
@@ -600,6 +652,14 @@ void *comm_modbus_thread(void *arg)
                           card * CH_PER_GROUP + CH_PER_GROUP);
             }
             card_fail[card] = 0;
+            if (card < MB_MAX_CARDS) card_silent[card] = 0;
+            /* a card that was off when the link came up, or that was
+             * swapped / power-cycled, may have other input types than the
+             * ones read at start: read them again now (bus_mtx is free) */
+            if (came_back) {
+                first_ok[card] = 1;
+                comm_refresh_types(card);
+            }
 
             data_lock();
             for (int c = 0; c < CH_PER_GROUP; c++) {

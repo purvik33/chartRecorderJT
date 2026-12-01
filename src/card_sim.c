@@ -22,6 +22,7 @@ typedef struct {
 static card_t cards[CARD_SIM_CARDS];
 static int    inited;
 static int    noise = 150;
+static int    fail_left;       /* bus transactions still to be "lost" */
 static int    bitmap_on = 1;   /* 0 = model older firmware without IR 24/25 */
 
 /* the card reloads these when a channel's type is changed */
@@ -83,6 +84,7 @@ void card_sim_reset(void)
                                            7.4f, 9.6f, 3.25f, 11.2f };
     memset(cards, 0, sizeof(cards));
     bitmap_on = 1;
+    fail_left = 0;
     for (int k = 0; k < CARD_SIM_CARDS; k++) {
         card_t *c = &cards[k];
         c->cal_ch = -1;
@@ -118,6 +120,7 @@ int card_sim_read(int card, int fc, int addr, int n, uint16_t *out)
 {
     card_t *c = get(card);
     if (!c || n < 1 || n > 32) return -1;
+    if (fail_left > 0) { fail_left--; return -1; }
 
     /* one sample per channel for the whole request, as on the real card:
      * both words of a float (and the raw count) come from the same scan */
@@ -178,6 +181,7 @@ int card_sim_write(int card, int addr, uint16_t val)
 {
     card_t *c = get(card);
     if (!c) return -1;
+    if (fail_left > 0) { fail_left--; return -1; }
 
     if (addr < NCH) {
         if (val > CAL_TYPE_MAX) return 0;
@@ -242,6 +246,7 @@ void card_sim_set_open(int card, int ch, int open)
 
 void card_sim_set_noise(int counts) { noise = counts < 0 ? 0 : counts; }
 void card_sim_set_bitmap(int on)    { bitmap_on = on ? 1 : 0; }
+void card_sim_fail(int n)           { fail_left = n < 0 ? 0 : n; }
 
 float card_sim_reading(int card, int ch)
 {

@@ -16,6 +16,9 @@ int  comm_link_ok(void);
  * All return 0 on success, <0 on failure. Modbus source only. */
 int  mb_service_read(int slave, int fc, int addr, int n, uint16_t *out);
 int  mb_service_write(int slave, int addr, uint16_t val);   /* FC06 */
+/* write, then read the register back: 0 only when the card holds the value
+ * (-1 not acknowledged, -2 reads back differently, -3 read-back failed) */
+int  mb_service_write_verify(int slave, int addr, uint16_t val);
 
 /* read the card's sensor-type registers (FC03 0..7) and update the
  * per-channel sensor names shown in the UI */

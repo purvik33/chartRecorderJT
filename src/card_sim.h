@@ -20,6 +20,7 @@ void  card_sim_set_type(int card, int ch, int type);
 void  card_sim_set_input(int card, int ch, float value);  /* in calibration units */
 void  card_sim_set_open(int card, int ch, int open);
 void  card_sim_set_noise(int counts);                     /* +/- ADC counts */
+void  card_sim_fail(int n);           /* the next n bus transactions get no answer */
 void  card_sim_set_bitmap(int on);    /* 0 = no calibrated-types bitmap (old firmware) */
 float card_sim_reading(int card, int ch);                 /* calibrated reading */
 int   card_sim_cal_valid(int card, int type);
