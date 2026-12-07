@@ -45,6 +45,7 @@ static void set_defaults(void)
     g_cfg.color_mode   = 0;
     g_cfg.single_color = 0;
     g_cfg.trend_style  = 0;
+    g_cfg.ofs_ev_show  = 1;
     for (int i = 0; i < 40; i++) g_cfg.ch_color[i] = i % 8;
 
     g_cfg.tcp_enable = 1;
@@ -143,6 +144,7 @@ void config_load(void)
             else if (!strcmp(key, "color_mode"))     g_cfg.color_mode = atoi(val);
             else if (!strcmp(key, "single_color"))   g_cfg.single_color = atoi(val);
             else if (!strcmp(key, "trend_style"))    g_cfg.trend_style = atoi(val);
+            else if (!strcmp(key, "ofs_ev_show"))    g_cfg.ofs_ev_show = atoi(val) ? 1 : 0;
             else if (!strcmp(key, "tcp_enable"))     g_cfg.tcp_enable = atoi(val);
             else if (!strcmp(key, "tcp_port"))       g_cfg.tcp_port = atoi(val);
             else if (!strcmp(key, "tcp_unit"))       g_cfg.tcp_unit = atoi(val);
@@ -349,6 +351,7 @@ int config_save(void)
     fprintf(f, "color_mode=%d\n",   g_cfg.color_mode);
     fprintf(f, "single_color=%d\n", g_cfg.single_color);
     fprintf(f, "trend_style=%d\n",  g_cfg.trend_style);
+    fprintf(f, "ofs_ev_show=%d\n",  g_cfg.ofs_ev_show);
     for (int i = 0; i < 40; i++)
         fprintf(f, "ch_color%d=%d\n", i, g_cfg.ch_color[i]);
 

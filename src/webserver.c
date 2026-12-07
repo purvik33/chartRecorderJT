@@ -751,10 +751,11 @@ static void api_live(wsock_t s)
     o += snprintf(body + o, sizeof(body) - (size_t)o,
                   "{\"fw\":\"" FW_VERSION "\",\"grp\":%d,\"link\":%d,"
                   "\"alarms\":%d,\"time\":\"%02d:%02d:%02d\","
-                  "\"storage\":%d,\"clock\":%d,\"ch\":[",
+                  "\"storage\":%d,\"clock\":%d,\"ofs_ev\":%d,\"ch\":[",
                   ui_group() + 1, comm_link_ok(), alarm_active_count(),
                   tm.tm_hour, tm.tm_min, tm.tm_sec,
-                  storage_fault() ? 0 : 1, clock_suspect() ? 0 : 1);
+                  storage_fault() ? 0 : 1, clock_suspect() ? 0 : 1,
+                  event_offset_shown());
 
     int nch = g_cfg.cards * CH_PER_GROUP;
     data_lock();
@@ -1417,6 +1418,7 @@ static void cfg_set(const char *k, const char *v)
             const char *f = us + 1;
             channel_t *c = &g_ch[idx];
             data_lock();
+            float ofs_old = c->offset;
             if (!strcmp(f, "tag"))      { SETSTR(c->tag, v);  clean_field(c->tag); }
             else if (!strcmp(f, "unit")) { SETSTR(c->unit, v); clean_field(c->unit); }
             else if (!strcmp(f, "lo"))    setf(&c->lo, v);
@@ -1428,7 +1430,11 @@ static void cfg_set(const char *k, const char *v)
             else if (!strcmp(f, "cnthi")) setf(&c->cnt_hi, v);
             else if (!strcmp(f, "dec"))   c->decimals = clampi(atoi(v), 0, 4);
             else if (!strcmp(f, "offset")) setf(&c->offset, v);
+            float ofs_new = c->offset;
             data_unlock();
+            if (ofs_new != ofs_old)
+                event_log("OFFSET", "CH%d offset %+g -> %+g (web)", idx + 1,
+                          (double)ofs_old, (double)ofs_new);
         }
     }
 }

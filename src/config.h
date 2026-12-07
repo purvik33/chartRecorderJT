@@ -51,6 +51,8 @@ typedef struct {
     int  color_mode;      /* 0 = multi-colour per channel, 1 = single */
     int  single_color;    /* palette index used in single mode */
     int  trend_style;     /* 0 = line (full width), 1 = line + values panel */
+    int  ofs_ev_show;     /* 1 = OFFSET events listed in the event views; they
+                           * are ALWAYS written to the event file / exports */
     int  ch_color[40];    /* palette index per channel (all cards) */
 
     /* network / Modbus TCP server */

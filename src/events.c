@@ -11,6 +11,7 @@
 #include "users.h"
 #include "crypto.h"
 #include "logger.h"
+#include "config.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -167,6 +168,11 @@ void event_log(const char *category, const char *fmt, ...)
     storage_note(STORE_EVENT, ok);
 }
 
+int event_offset_shown(void)
+{
+    return cfr_on() || g_cfg.ofs_ev_show;
+}
+
 static void ev_rev(event_rec_t *out, int a, int b)
 {
     for (; a < b; a++, b--) {
@@ -178,6 +184,7 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
 {
     int n = 0, h0 = 0;
     if (max <= 0) return 0;
+    int show_ofs = event_offset_shown();
     for (time_t day = t0; day <= t1 + 86400; day += 86400) {
         struct tm dt = loc_tm(day);
         char path[64];
@@ -203,6 +210,7 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
                        ts, cat, desc, user, hash) < 4)
                 continue;
             if (filter == 1 && !strcmp(cat, "COMM")) continue;
+            if (filter == 1 && !show_ofs && !strcmp(cat, "OFFSET")) continue;
             if (filter == 2 &&  strcmp(cat, "COMM")) continue;
 
             int y, mo, d, hh, mi, ss;

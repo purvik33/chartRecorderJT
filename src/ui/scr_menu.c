@@ -643,7 +643,9 @@ static void ch_save_cb(lv_event_t *e)
     c->hi     = (float)atof(lv_textarea_get_text(ta_hi));
     c->alm_hi = (float)atof(lv_textarea_get_text(ta_ahi));
     c->alm_lo = (float)atof(lv_textarea_get_text(ta_alo));
+    float ofs_old = c->offset;
     c->offset = (float)atof(lv_textarea_get_text(ta_offset));
+    float ofs_new = c->offset;
     /* linear input types (12-19) are scaled from ADC counts to [lo,hi] by
      * the recorder; the user zero/span are the count endpoints. RTD/TC
      * (1-11) come pre-calculated from the card, so no scaling. */
@@ -657,6 +659,9 @@ static void ch_save_cb(lv_event_t *e)
     data_unlock();
     config_save();
     save_set_dirty(0);
+    if (ofs_new != ofs_old)
+        event_log("OFFSET", "CH%d offset %+g -> %+g", ch + 1,
+                  (double)ofs_old, (double)ofs_new);
 
     if (!type_known) {
         /* the card never told us its type and the operator did not pick
@@ -3522,10 +3527,14 @@ static void fill_events(void)
     int headi = 0, cnt = 0;
 
     FILE *f = fopen(path, "r");
+    int show_ofs = event_offset_shown();
     if (f) {
         char line[240];
         while (fgets(line, sizeof(line), f)) {
             if (!strncmp(line, "timestamp", 9)) continue;
+            /* OFFSET entries stay in the file; listed only when shown */
+            const char *c1 = strchr(line, ',');
+            if (!show_ofs && c1 && !strncmp(c1 + 1, "OFFSET,", 7)) continue;
             line[strcspn(line, "\r\n")] = 0;
             snprintf(ring[headi], sizeof(ring[0]), "%s", line);
             headi = (headi + 1) % EV_MAX;
@@ -3543,7 +3552,8 @@ static void fill_events(void)
     for (int i = 0; i < cnt; i++) {
         int idx = (headi - 1 - i + EV_MAX) % EV_MAX;
         char ts[24] = "", cat[16] = "", desc[200] = "", usr[20] = "";
-        sscanf(ring[idx], "%23[^,],%15[^,],%199[^,],%19[^\n]",
+        /* user stops at the comma before the entry's hash */
+        sscanf(ring[idx], "%23[^,],%15[^,],%199[^,],%19[^,\n]",
                ts, cat, desc, usr);
         lv_table_set_cell_value(ev_table, i + 1, 0,
                                 strlen(ts) > 11 ? ts + 11 : ts);
@@ -4530,7 +4540,7 @@ static void ofs_clear_cb(lv_event_t *e)
     for (int i = 0; i < CH_TOTAL; i++) g_ch[i].offset = 0.0f;
     data_unlock();
     int rc = config_save();
-    event_log("CONFIG", "All channel offsets cleared to 0 (%d changed: %s)",
+    event_log("OFFSET", "All channel offsets cleared to 0 (%d changed: %s)",
               n, list);
     ofs_result(rc == 0 ? "All offsets cleared to 0. Restore last offsets"
                          " brings them back."
@@ -4557,7 +4567,7 @@ static void ofs_restore_cb(lv_event_t *e)
     data_unlock();
     int rc = config_save();
     struct tm tm = loc_tm(when);
-    event_log("CONFIG", "Channel offsets restored from %02d-%02d-%02d"
+    event_log("OFFSET", "Channel offsets restored from %02d-%02d-%02d"
               " %02d:%02d (%d set: %s)", tm.tm_mday, tm.tm_mon + 1,
               (tm.tm_year + 1900) % 100, tm.tm_hour, tm.tm_min, n,
               n ? list : "-");
@@ -4565,6 +4575,27 @@ static void ofs_restore_cb(lv_event_t *e)
                        : "Offsets restored, but the settings file could not"
                          " be written (storage fault).", rc == 0);
     ofs_refresh();
+}
+
+/* "Show offset events": only decides whether the event VIEWS list the
+ * OFFSET entries - they are always written to the event file and exports.
+ * Applied at once; the change itself is logged (as CONFIG, always shown). */
+static void ofs_apply_show(int show)
+{
+    if (cfr_on() || show == g_cfg.ofs_ev_show) return;
+    g_cfg.ofs_ev_show = show;
+    config_save();
+    event_log("CONFIG", "Offset events %s the event view (still recorded"
+              " in the event file)", show ? "shown in" : "hidden from");
+    ofs_result(show ? "Offset events are listed in the event view again."
+                    : "Offset events hidden from the event view. They are"
+                      " still recorded and included in event exports.", 1);
+}
+
+static void ofs_show_cb(lv_event_t *e)
+{
+    lv_obj_t *dd = lv_event_get_target(e);
+    ofs_apply_show(lv_dropdown_get_selected(dd) == 0 ? 1 : 0);
 }
 
 static lv_obj_t *ofs_btn(const char *txt, lv_event_cb_t cb, lv_color_t bg,
@@ -4607,11 +4638,17 @@ static void build_offset_form(void)
                               ofs_restore_cb, COL_PANEL, COL_TEXT);
     lbl_ofs_res = ofs_lbl(COL_MUTED);
 
+    lv_obj_t *dd_show = form_dd(form_row("Show offset events"), "Yes\nNo",
+                                g_cfg.ofs_ev_show ? 0 : 1);
+    lv_obj_set_width(dd_show, 140);
+    lv_obj_add_event_cb(dd_show, ofs_show_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
     lv_obj_t *note = lv_label_create(panel);
     lv_label_set_text(note,
         "Clear sets the offset of all 40 channels to 0 in one press; the"
         " offsets in use are saved first. Restore puts the last saved set"
-        " back. Both are written to the event log.");
+        " back. Offset changes are always recorded in the event file;"
+        " Show offset events = No only leaves them out of the event list.");
     lv_obj_set_style_text_color(note, COL_MUTED, 0);
     lv_obj_set_style_text_font(note, &font_units_12, 0);
     lv_obj_set_width(note, LV_PCT(100));
@@ -4908,8 +4945,15 @@ void scr_menu_debug(const char *cmd)
         build_offset_form();
         return;
     }
+    if (!strcmp(cmd, "evlog")) {
+        page_open(main_icons[M_EVENTS], main_names[M_EVENTS], 0);
+        build_events_form();
+        return;
+    }
     if (!strcmp(cmd, "ofsclear"))   { ofs_clear_cb(NULL);   return; }
     if (!strcmp(cmd, "ofsrestore")) { ofs_restore_cb(NULL); return; }
+    if (sscanf(cmd, "ofsshow %d", &n) == 1) { ofs_apply_show(n ? 1 : 0);
+                                              return; }
     /* data export page: open it, pick a quick range, start / cancel */
     if (!strcmp(cmd, "export")) {
         page_open(main_icons[M_EXPORT], main_names[M_EXPORT], 0);

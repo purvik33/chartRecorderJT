@@ -6,6 +6,7 @@
  * Run from an empty folder: it writes logs/ there. */
 #include "alarm.h"
 #include "events.h"
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,9 @@
 #endif
 
 static int fails, checks;
+static int stub_cfr;
+app_cfg_t g_cfg;
+int cfr_on(void) { return stub_cfr; }
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; \
     printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
     printf("\n"); } } while (0)
@@ -80,6 +84,28 @@ int main(void)
     /* exactly max+1 */
     n = events_load(base, base + 86399, ev, 1, 0);
     CHECK(n == 1 && !strcmp(ev[0].desc, "entry 199999"), "max 1");
+
+    /* OFFSET entries: always loaded for exports (filter 0), left out of
+     * the operator view (filter 1) only while "Show offset events" = No */
+    f = fopen("logs/events-2026-12-04.csv", "w");
+    fprintf(f, "timestamp,category,description,user,hash\n");
+    fprintf(f, "2026-12-04 10:00:00,CONFIG,a,SYSTEM,%064d\n", 0);
+    fprintf(f, "2026-12-04 10:00:01,OFFSET,b,SYSTEM,%064d\n", 0);
+    fprintf(f, "2026-12-04 10:00:02,CONFIG,c,SYSTEM,%064d\n", 0);
+    fclose(f);
+    g_cfg.ofs_ev_show = 1;
+    n = events_load(base + 86400, base + 2 * 86400 - 1, ev, 100, 1);
+    CHECK(n == 3, "shown: %d rows", n);
+    g_cfg.ofs_ev_show = 0;
+    n = events_load(base + 86400, base + 2 * 86400 - 1, ev, 100, 1);
+    CHECK(n == 2 && !strcmp(ev[1].desc, "c"), "hidden: %d rows", n);
+    n = events_load(base + 86400, base + 2 * 86400 - 1, ev, 100, 0);
+    CHECK(n == 3, "export still has the OFFSET row: %d", n);
+    stub_cfr = 1;
+    n = events_load(base + 86400, base + 2 * 86400 - 1, ev, 100, 1);
+    CHECK(n == 3, "21 CFR mode always shows: %d", n);
+    stub_cfr = 0;
+    g_cfg.ofs_ev_show = 1;
 
     /* ---- alarms: SET / ACK / CLEAR for 40 channels ---- */
     f = fopen("logs/alarms-2026-12-03.csv", "w");

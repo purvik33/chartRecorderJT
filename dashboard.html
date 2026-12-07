@@ -1251,6 +1251,7 @@ async function loadAlarms(){
       const p=l.split(",");
       const cat=(p[1]||"").trim();
       if(/^COMM$/i.test(cat))continue;   // internal link diagnostics -> Settings, not the audit view
+      if(/^OFFSET$/i.test(cat)&&LIVE&&LIVE.ofs_ev===0)continue;   // kept in the file + downloads; listed only when "Show offset events" = Yes
       log.push({ts:p[0]||"",cat:cat,desc:p[2]||"",
                 user:(p[3]||"").trim(),src:"event"});
     }
