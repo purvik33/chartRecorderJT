@@ -15,7 +15,7 @@
  *     +-------+-------+-------+-------+
  *
  * Double tap a small tile: it becomes the big one. Double tap the big
- * tile (or press its close button): back to the normal 4x2 screen.
+ * tile: back to the normal 4x2 screen.
  * A single tap does nothing. */
 #include "ui.h"
 #include "data_model.h"
@@ -31,7 +31,6 @@ typedef struct {
     lv_obj_t *lbl_unit;
     lv_obj_t *lbl_sp_l;    /* alarm setpoint L: bottom left  */
     lv_obj_t *lbl_sp_h;    /* alarm setpoint H: bottom right */
-    lv_obj_t *btn_back;    /* "back to all channels", big tile only */
 } tile_t;
 
 static tile_t tiles[CH_PER_GROUP];
@@ -71,9 +70,7 @@ static void tile_style(tile_t *t, int mode)
     lv_obj_set_style_text_font(t->lbl_sp_l, f_small, 0);
     lv_obj_set_style_text_font(t->lbl_sp_h, f_small, 0);
     lv_obj_align(t->lbl_tag, LV_ALIGN_TOP_LEFT, 0, 0);
-    /* the big tile keeps its top right corner for the back button */
-    lv_obj_align(t->lbl_sensor, LV_ALIGN_TOP_RIGHT,
-                 mode == TM_BIG ? -56 : 0, mode == TM_BIG ? 6 : 0);
+    lv_obj_align(t->lbl_sensor, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     switch (mode) {
     case TM_BIG:
@@ -101,8 +98,6 @@ static void tile_style(tile_t *t, int mode)
         lv_obj_remove_flag(t->lbl_sp_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(t->lbl_sp_h, LV_OBJ_FLAG_HIDDEN);
     }
-    if (mode == TM_BIG) lv_obj_remove_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
-    else                lv_obj_add_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* place every tile for the current `focus` */
@@ -179,13 +174,6 @@ static void tile_cb(lv_event_t *e)
     tap_tick = now;
 }
 
-static void back_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    tap_tile = -1;
-    focus_set(-1);
-}
-
 #ifdef RECORDER_SIM
 /* scripted check: "dfocus N" enlarges tile N (0..7), "dfocus -1" = normal,
  * "dtap N" = one tap on tile N, "ddtap N" = a double tap on it */
@@ -258,22 +246,6 @@ void scr_digital_build(lv_obj_t *parent)
         lv_obj_set_style_text_color(t->lbl_sp_h, COL_MUTED, 0);
         lv_obj_set_style_text_font(t->lbl_sp_h, &font_units_12, 0);
         lv_obj_align(t->lbl_sp_h, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
-
-        /* back to all channels: shown on the enlarged tile only */
-        t->btn_back = lv_button_create(t->tile);
-        lv_obj_set_size(t->btn_back, 46, 38);
-        lv_obj_align(t->btn_back, LV_ALIGN_TOP_RIGHT, 0, 0);
-        lv_obj_set_style_bg_color(t->btn_back, COL_BG, 0);
-        lv_obj_set_style_bg_opa(t->btn_back, LV_OPA_70, 0);
-        lv_obj_set_style_border_color(t->btn_back, COL_BORDER, 0);
-        lv_obj_set_style_border_width(t->btn_back, 1, 0);
-        lv_obj_set_style_shadow_width(t->btn_back, 0, 0);
-        lv_obj_add_event_cb(t->btn_back, back_cb, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *bl = lv_label_create(t->btn_back);
-        lv_label_set_text(bl, LV_SYMBOL_CLOSE);
-        lv_obj_set_style_text_color(bl, COL_TEXT, 0);
-        lv_obj_center(bl);
-        lv_obj_add_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
     }
     built = true;
     tap_tile = -1;
