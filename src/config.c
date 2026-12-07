@@ -392,3 +392,64 @@ int config_save(void)
     }
     return 0;
 }
+
+/* ---- last offset set (Display > Offset clear) ----
+ * "Clear all offsets" first copies every channel's offset here, so
+ * "Restore last offsets" can put them back. Own small file so it
+ * survives restarts without touching recorder.ini's format. */
+#define OFS_PATH "offsets_last.ini"
+#define OFS_TMP  "offsets_last.ini.tmp"
+
+int offsets_backup_save(const float *ofs, int n, time_t when)
+{
+    FILE *f = fopen(OFS_TMP, "w");
+    if (!f) return -1;
+    int bad = fprintf(f, "saved=%lld\n", (long long)when) < 0;
+    for (int i = 0; i < n; i++)
+        if (fprintf(f, "ch%d=%.9g\n", i + 1, (double)ofs[i]) < 0) bad = 1;
+    if (fflush(f) != 0 || ferror(f)) bad = 1;
+#ifndef _WIN32
+    if (fsync(fileno(f)) != 0) bad = 1;
+#else
+    _commit(_fileno(f));
+#endif
+    if (fclose(f) != 0) bad = 1;
+    if (!bad) {
+#ifdef _WIN32
+        remove(OFS_PATH);
+#endif
+        if (rename(OFS_TMP, OFS_PATH) != 0) bad = 1;
+    }
+#ifndef _WIN32
+    if (!bad) {
+        int d = open(".", O_RDONLY | O_DIRECTORY);
+        if (d >= 0) { fsync(d); close(d); }
+    }
+#endif
+    if (bad) remove(OFS_TMP);
+    return bad ? -1 : 0;
+}
+
+int offsets_backup_load(float *ofs, int n, time_t *when)
+{
+    FILE *f = fopen(OFS_PATH, "r");
+    if (!f) return -1;
+    long long t = 0;
+    int got = 0, have_t = 0;
+    for (int i = 0; i < n; i++) ofs[i] = 0.0f;
+    char line[96];
+    while (fgets(line, sizeof(line), f)) {
+        int ch;
+        double v;
+        if (sscanf(line, "saved=%lld", &t) == 1) have_t = 1;
+        else if (sscanf(line, "ch%d=%lf", &ch, &v) == 2 &&
+                 ch >= 1 && ch <= n) {
+            ofs[ch - 1] = (float)v;
+            got++;
+        }
+    }
+    fclose(f);
+    if (!have_t || got != n) return -1;     /* torn or foreign file */
+    if (when) *when = (time_t)t;
+    return 0;
+}

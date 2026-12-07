@@ -2,6 +2,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include <time.h>
+
 /* manufacturer master password - accepted at every password/PIN prompt so a
  * device can always be recovered even if the customer changed everything */
 #define MASTER_PW "39003900"
@@ -107,5 +109,11 @@ extern app_cfg_t g_cfg;
 
 void config_load(void);   /* reads recorder.ini; missing file = defaults */
 int  config_save(void);  /* 0 = on the medium; never leaves a half file */   /* writes recorder.ini incl. channel setup */
+
+/* last offset set kept by Display > Offset clear (offsets_last.ini):
+ * save n offsets with the time they were taken; load returns 0 only for
+ * a complete file. */
+int  offsets_backup_save(const float *ofs, int n, time_t when);
+int  offsets_backup_load(float *ofs, int n, time_t *when);
 
 #endif

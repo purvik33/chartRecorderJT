@@ -41,11 +41,12 @@ static const char *main_icons[M_COUNT] =
 static int main_map[M_COUNT];   /* visible row -> section id */
 
 /* Display submenu */
-typedef enum { D_THEME = 0, D_COLORS, D_TREND, D_COUNT } disp_sec_t;
+/* D_OFFSET stays last: it is left off the list while 21 CFR mode is on */
+typedef enum { D_THEME = 0, D_COLORS, D_TREND, D_OFFSET, D_COUNT } disp_sec_t;
 static const char *disp_names[D_COUNT] =
-    { "Theme", "Channel colours", "Trend style" };
+    { "Theme", "Channel colours", "Trend style", "Offset clear" };
 static const char *disp_icons[D_COUNT] =
-    { LV_SYMBOL_IMAGE, LV_SYMBOL_TINT, LV_SYMBOL_LIST };
+    { LV_SYMBOL_IMAGE, LV_SYMBOL_TINT, LV_SYMBOL_LIST, LV_SYMBOL_REFRESH };
 
 /* Factory settings submenu */
 typedef enum {
@@ -4430,6 +4431,195 @@ static void build_trendstyle_form(void)
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
 }
 
+/* ---- Offset clear (Display submenu, 21 CFR mode off only) ----
+ * Clear all offsets: one press sets every channel's offset to 0. The
+ * offsets in use just before are kept in offsets_last.ini, so Restore
+ * last offsets puts them back. Both actions go into the event log. */
+static lv_obj_t *lbl_ofs_now, *lbl_ofs_saved, *btn_ofs_restore, *lbl_ofs_res;
+
+/* "CH3 +0.50, CH7 -1.2, ..." for the non-zero entries; returns the count */
+static int ofs_list(const float *ofs, char *buf, size_t len)
+{
+    int n = 0;
+    size_t pos = 0;
+    buf[0] = 0;
+    for (int i = 0; i < CH_TOTAL; i++) {
+        if (ofs[i] == 0.0f) continue;
+        n++;
+        if (pos < len)
+            pos += (size_t)snprintf(buf + pos, len - pos, "%sCH%d %+g",
+                                    n > 1 ? ", " : "", i + 1,
+                                    (double)ofs[i]);
+    }
+    if (pos >= len && len > 4) memcpy(buf + len - 4, "...", 4);
+    return n;
+}
+
+/* the labels belong to the page: only touch them while it is on screen */
+static int ofs_page_live(void)
+{
+    return lbl_ofs_res && lv_obj_is_valid(lbl_ofs_res) &&
+           lv_obj_is_valid(lbl_ofs_now) && lv_obj_is_valid(lbl_ofs_saved) &&
+           lv_obj_is_valid(btn_ofs_restore);
+}
+
+static void ofs_refresh(void)
+{
+    if (!ofs_page_live()) return;
+    float cur[CH_TOTAL], old[CH_TOTAL];
+    char list[220];
+    time_t when;
+
+    data_lock();
+    for (int i = 0; i < CH_TOTAL; i++) cur[i] = g_ch[i].offset;
+    data_unlock();
+    int n = ofs_list(cur, list, sizeof(list));
+    if (n)
+        lv_label_set_text_fmt(lbl_ofs_now, "Offsets in use: %d channel%s"
+                              "  (%s)", n, n == 1 ? "" : "s", list);
+    else
+        lv_label_set_text(lbl_ofs_now, "Offsets in use: none - every"
+                                       " channel's offset is 0");
+
+    if (offsets_backup_load(old, CH_TOTAL, &when) == 0) {
+        struct tm tm = loc_tm(when);
+        n = ofs_list(old, list, sizeof(list));
+        lv_label_set_text_fmt(lbl_ofs_saved,
+            "Last set saved %02d-%02d-%02d %02d:%02d: %d channel%s  (%s)",
+            tm.tm_mday, tm.tm_mon + 1, (tm.tm_year + 1900) % 100,
+            tm.tm_hour, tm.tm_min, n, n == 1 ? "" : "s", n ? list : "-");
+        lv_obj_remove_state(btn_ofs_restore, LV_STATE_DISABLED);
+    } else {
+        lv_label_set_text(lbl_ofs_saved, "Last set: nothing saved yet");
+        lv_obj_add_state(btn_ofs_restore, LV_STATE_DISABLED);
+    }
+}
+
+static void ofs_result(const char *txt, int good)
+{
+    if (!ofs_page_live()) return;
+    lv_label_set_text(lbl_ofs_res, txt);
+    lv_obj_set_style_text_color(lbl_ofs_res,
+                                good ? COL_ACCENT : COL_ALARM_TXT, 0);
+}
+
+static void ofs_clear_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (cfr_on()) { ofs_result("Not available in 21 CFR mode.", 0); return; }
+
+    float cur[CH_TOTAL];
+    data_lock();
+    for (int i = 0; i < CH_TOTAL; i++) cur[i] = g_ch[i].offset;
+    data_unlock();
+    char list[160];
+    int n = ofs_list(cur, list, sizeof(list));
+    if (n == 0) {
+        /* nothing to clear - and the saved set must not be overwritten
+         * with zeros by a second press */
+        ofs_result("All offsets are already 0 - nothing changed.", 1);
+        ofs_refresh();
+        return;
+    }
+    if (offsets_backup_save(cur, CH_TOTAL, time(NULL)) != 0) {
+        ofs_result("NOT cleared: the current offsets could not be saved"
+                   " for restore (storage fault).", 0);
+        return;
+    }
+    data_lock();
+    for (int i = 0; i < CH_TOTAL; i++) g_ch[i].offset = 0.0f;
+    data_unlock();
+    int rc = config_save();
+    event_log("CONFIG", "All channel offsets cleared to 0 (%d changed: %s)",
+              n, list);
+    ofs_result(rc == 0 ? "All offsets cleared to 0. Restore last offsets"
+                         " brings them back."
+                       : "Offsets cleared, but the settings file could not"
+                         " be written (storage fault).", rc == 0);
+    ofs_refresh();
+}
+
+static void ofs_restore_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (cfr_on()) { ofs_result("Not available in 21 CFR mode.", 0); return; }
+
+    float old[CH_TOTAL];
+    time_t when;
+    if (offsets_backup_load(old, CH_TOTAL, &when) != 0) {
+        ofs_result("No saved offset set to restore.", 0);
+        return;
+    }
+    char list[160];
+    int n = ofs_list(old, list, sizeof(list));
+    data_lock();
+    for (int i = 0; i < CH_TOTAL; i++) g_ch[i].offset = old[i];
+    data_unlock();
+    int rc = config_save();
+    struct tm tm = loc_tm(when);
+    event_log("CONFIG", "Channel offsets restored from %02d-%02d-%02d"
+              " %02d:%02d (%d set: %s)", tm.tm_mday, tm.tm_mon + 1,
+              (tm.tm_year + 1900) % 100, tm.tm_hour, tm.tm_min, n,
+              n ? list : "-");
+    ofs_result(rc == 0 ? "Last offsets restored."
+                       : "Offsets restored, but the settings file could not"
+                         " be written (storage fault).", rc == 0);
+    ofs_refresh();
+}
+
+static lv_obj_t *ofs_btn(const char *txt, lv_event_cb_t cb, lv_color_t bg,
+                         lv_color_t fg)
+{
+    lv_obj_t *b = lv_button_create(panel);
+    lv_obj_set_size(b, 300, 52);
+    lv_obj_set_style_bg_color(b, bg, 0);
+    lv_obj_set_style_border_color(b, COL_BORDER, 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, fg, 0);
+    lv_obj_set_style_text_font(l, &font_units_16, 0);
+    lv_obj_center(l);
+    return b;
+}
+
+static lv_obj_t *ofs_lbl(lv_color_t col)
+{
+    lv_obj_t *l = lv_label_create(panel);
+    lv_label_set_text(l, "");
+    lv_obj_set_style_text_font(l, &font_units_14, 0);
+    lv_obj_set_style_text_color(l, col, 0);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    return l;
+}
+
+static void build_offset_form(void)
+{
+    lbl_ofs_now = ofs_lbl(COL_TEXT);
+    ofs_btn(LV_SYMBOL_TRASH "  Clear all offsets", ofs_clear_cb, COL_ALARM,
+            lv_color_hex(0xFFFFFF));
+    lbl_ofs_saved = ofs_lbl(COL_MUTED);
+    btn_ofs_restore = ofs_btn(LV_SYMBOL_REFRESH "  Restore last offsets",
+                              ofs_restore_cb, COL_PANEL, COL_TEXT);
+    lbl_ofs_res = ofs_lbl(COL_MUTED);
+
+    lv_obj_t *note = lv_label_create(panel);
+    lv_label_set_text(note,
+        "Clear sets the offset of all 40 channels to 0 in one press; the"
+        " offsets in use are saved first. Restore puts the last saved set"
+        " back. Both are written to the event log.");
+    lv_obj_set_style_text_color(note, COL_MUTED, 0);
+    lv_obj_set_style_text_font(note, &font_units_12, 0);
+    lv_obj_set_width(note, LV_PCT(100));
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+
+    ofs_refresh();
+}
+
 static void disp_item_cb(lv_event_t *e)
 {
     disp_sec_t s = (disp_sec_t)(intptr_t)lv_event_get_user_data(e);
@@ -4437,6 +4627,7 @@ static void disp_item_cb(lv_event_t *e)
     if (s == D_COLORS) build_colors_form();
     if (s == D_THEME)  build_theme_form();
     if (s == D_TREND)  build_trendstyle_form();
+    if (s == D_OFFSET) build_offset_form();
 }
 
 /* hardware-restart confirmation over the Factory settings list */
@@ -4640,8 +4831,11 @@ static void show_net_list(void)
 
 static void show_disp_list(void)
 {
+    /* Offset clear is a one-press change of recorded values: offered only
+     * when 21 CFR mode is off (with it on, offsets change per channel
+     * under a signed-in user) */
     build_menu_list("Display", disp_names, disp_icons,
-                    D_COUNT, disp_item_cb);
+                    cfr_on() ? D_OFFSET : D_COUNT, disp_item_cb);
 }
 
 static void show_main_list(void)
@@ -4707,6 +4901,15 @@ void scr_menu_debug(const char *cmd)
         build_cardcfg_form();
         return;
     }
+    /* Display list and Display > Offset clear */
+    if (!strcmp(cmd, "displist")) { show_disp_list(); return; }
+    if (!strcmp(cmd, "offsets")) {
+        page_open(disp_icons[D_OFFSET], disp_names[D_OFFSET], 2);
+        build_offset_form();
+        return;
+    }
+    if (!strcmp(cmd, "ofsclear"))   { ofs_clear_cb(NULL);   return; }
+    if (!strcmp(cmd, "ofsrestore")) { ofs_restore_cb(NULL); return; }
     /* data export page: open it, pick a quick range, start / cancel */
     if (!strcmp(cmd, "export")) {
         page_open(main_icons[M_EXPORT], main_names[M_EXPORT], 0);
