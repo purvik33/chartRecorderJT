@@ -149,13 +149,13 @@ void scr_bar_refresh(void)
         snap = g_ch[base + i];
         data_unlock();
 
-        lv_label_set_text_fmt(c->tag, "CH%d  %s", base + i + 1, snap.tag);
+        ui_lblf(c->tag, "CH%d  %s", base + i + 1, snap.tag);
         {   /* range labels with the channel's configured decimals */
             char b[24];
             disp_str(b, sizeof(b), (double)snap.hi, ch_dec(&snap));
-            lv_label_set_text_fmt(c->hi_lbl, "%s", b);
+            ui_lblf(c->hi_lbl, "%s", b);
             disp_str(b, sizeof(b), (double)snap.lo, ch_dec(&snap));
-            lv_label_set_text_fmt(c->lo_lbl, "%s", b);
+            ui_lblf(c->lo_lbl, "%s", b);
         }
 
         lv_color_t chcol = ui_ch_color(base + i);
@@ -169,20 +169,20 @@ void scr_bar_refresh(void)
         if (pct > 1) pct = 1;
         int fh = ok ? (int)(pct * TRK_H) : 0;
         lv_obj_set_height(c->fill, fh);
-        lv_obj_set_style_bg_color(c->fill, alm ? COL_ALARM : chcol, 0);
+        ui_bg_color(c->fill, alm ? COL_ALARM : chcol);
 
         /* alarm limit markers */
         if (snap.alm_hi > snap.lo && snap.alm_hi < snap.hi) {
             lv_obj_set_y(c->mk_hi, scale_y(snap.alm_hi, snap.lo, snap.hi) - 1);
-            lv_obj_remove_flag(c->mk_hi, LV_OBJ_FLAG_HIDDEN);
+            ui_hidden(c->mk_hi, 0);
         } else {
-            lv_obj_add_flag(c->mk_hi, LV_OBJ_FLAG_HIDDEN);
+            ui_hidden(c->mk_hi, 1);
         }
         if (snap.alm_lo > snap.lo && snap.alm_lo < snap.hi) {
             lv_obj_set_y(c->mk_lo, scale_y(snap.alm_lo, snap.lo, snap.hi) - 1);
-            lv_obj_remove_flag(c->mk_lo, LV_OBJ_FLAG_HIDDEN);
+            ui_hidden(c->mk_lo, 0);
         } else {
-            lv_obj_add_flag(c->mk_lo, LV_OBJ_FLAG_HIDDEN);
+            ui_hidden(c->mk_lo, 1);
         }
 
         /* value + unit */
@@ -195,22 +195,22 @@ void scr_bar_refresh(void)
             case CH_OPEN:  txt = "OPEN";  break;
             default:                      break;
             }
-            lv_label_set_text(c->val, txt);
-            lv_obj_set_style_text_font(c->val, &font_units_16, 0);
-            lv_obj_set_style_text_color(c->val, COL_MUTED, 0);
-            lv_label_set_text(c->unit, "");
-            lv_obj_set_style_border_color(c->track, COL_BORDER, 0);
+            ui_lbl(c->val, txt);
+            ui_text_font(c->val, &font_units_16);
+            ui_text_color(c->val, COL_MUTED);
+            ui_lbl(c->unit, "");
+            ui_border_color(c->track, COL_BORDER);
         } else {
             {   char vb[16];
-                lv_label_set_text(c->val,
+                ui_lbl(c->val,
                     disp_str(vb, sizeof vb, (double)snap.value, ch_dec(&snap)));
             }
-            lv_obj_set_style_text_font(c->val, &lv_font_montserrat_24, 0);
-            lv_obj_set_style_text_color(c->val,
-                                        alm ? COL_ALARM_TXT : chcol, 0);
-            lv_label_set_text(c->unit, snap.unit);
-            lv_obj_set_style_border_color(c->track,
-                                          alm ? COL_ALARM : COL_BORDER, 0);
+            ui_text_font(c->val, &lv_font_montserrat_24);
+            ui_text_color(c->val,
+                                        alm ? COL_ALARM_TXT : chcol);
+            ui_lbl(c->unit, snap.unit);
+            ui_border_color(c->track,
+                                          alm ? COL_ALARM : COL_BORDER);
         }
     }
 }

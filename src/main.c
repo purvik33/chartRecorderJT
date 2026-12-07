@@ -127,6 +127,9 @@ static void script_shot(const char *file)
     lv_draw_buf_destroy(snap);
 }
 
+static unsigned long perf_n;
+static double perf_sum, perf_max;
+
 static void script_tick(lv_timer_t *t)
 {
     LV_UNUSED(t);
@@ -136,7 +139,15 @@ static void script_tick(lv_timer_t *t)
     if (end) { *end = 0; script_pos = end + 1; } else script_pos = NULL;
     while (*cmd == ' ') cmd++;
 
+    int vn;
     if (!strcmp(cmd, "menu"))              ui_debug_view(VIEW_MENU);
+    else if (sscanf(cmd, "view %d", &vn) == 1) ui_debug_view(vn);
+    else if (!strcmp(cmd, "perf")) {       /* UI loop cost since last "perf" */
+        printf("PERF loops %lu  avg %.2f ms  max %.2f ms\n", perf_n,
+               perf_n ? perf_sum / (double)perf_n : 0.0, perf_max);
+        fflush(stdout);
+        perf_n = 0; perf_sum = 0; perf_max = 0;
+    }
     else if (!strncmp(cmd, "shot ", 5))    script_shot(cmd + 5);
     else if (!strcmp(cmd, "wait"))         { }
     else if (!strcmp(cmd, "quit"))         exit(0);
@@ -214,7 +225,19 @@ int main(int argc, char **argv)
 #endif
 
     while (1) {
+#ifdef RECORDER_SIM
+        struct timespec p0, p1;
+        timespec_get(&p0, TIME_UTC);
+#endif
         uint32_t wait = lv_timer_handler();
+#ifdef RECORDER_SIM
+        timespec_get(&p1, TIME_UTC);
+        {
+            double ms = (double)(p1.tv_sec - p0.tv_sec) * 1000.0 +
+                        (double)(p1.tv_nsec - p0.tv_nsec) / 1e6;
+            perf_n++; perf_sum += ms; if (ms > perf_max) perf_max = ms;
+        }
+#endif
         if (wait > 30) wait = 30;
         if (wait < 1)  wait = 1;
         sleep_ms(wait);

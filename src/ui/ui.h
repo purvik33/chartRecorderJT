@@ -3,6 +3,7 @@
 #define UI_H
 
 #include "lvgl.h"
+#include "ui_fast.h"
 
 /* Product colour themes - selected in Display > Theme, applied on
  * restart. All screens use the COL_* macros, so everything follows. */

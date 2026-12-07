@@ -146,13 +146,13 @@ void ui_toast(const char *msg, int is_error)
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *ic = lv_label_create(box);
-    lv_label_set_text(ic, is_error ? LV_SYMBOL_WARNING : LV_SYMBOL_OK);
+    ui_lbl(ic, is_error ? LV_SYMBOL_WARNING : LV_SYMBOL_OK);
     lv_obj_set_style_text_color(ic, is_error ? lv_color_white() : COL_ACCENT, 0);
     lv_obj_set_style_text_font(ic, &font_units_28, 0);
     lv_obj_align(ic, LV_ALIGN_LEFT_MID, 0, 0);
 
     lv_obj_t *l = lv_label_create(box);
-    lv_label_set_text(l, msg);
+    ui_lbl(l, msg);
     lv_obj_set_style_text_color(l, is_error ? lv_color_white() : COL_TEXT, 0);
     lv_obj_set_style_text_font(l, &font_units_28, 0);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -175,7 +175,7 @@ int ui_group_count(void)
 
 static void update_group_label(void)
 {
-    lv_label_set_text_fmt(lbl_group, "Group %d  |  CH %d-%d",
+    ui_lblf(lbl_group, "Group %d  |  CH %d-%d",
                           cur_group + 1,
                           cur_group * CH_PER_GROUP + 1,
                           cur_group * CH_PER_GROUP + CH_PER_GROUP);
@@ -548,23 +548,23 @@ static void refresh_timer_cb(lv_timer_t *t)
     const char *fault = storage_fault() ? "STORAGE FAULT"
                       : clock_suspect() ? "CLOCK FAULT" : NULL;
     if (fault && (now & 1)) {
-        lv_label_set_text(lbl_clock, fault);
+        ui_lbl(lbl_clock, fault);
     } else {
-        lv_label_set_text_fmt(lbl_clock, "%02d-%02d-%02d  %02d:%02d:%02d",
+        ui_lblf(lbl_clock, "%02d-%02d-%02d  %02d:%02d:%02d",
                               tm->tm_mday, tm->tm_mon + 1, tm->tm_year % 100,
                               tm->tm_hour, tm->tm_min, tm->tm_sec);
     }
-    lv_obj_set_style_text_color(lbl_clock, fault ? COL_ALARM_TXT : COL_MUTED, 0);
+    ui_text_color(lbl_clock, fault ? COL_ALARM_TXT : COL_MUTED);
 
     int act   = alarm_active_count();
     int unack = alarm_unacked_count();
     if (act > 0 || unack > 0) {
-        lv_label_set_text_fmt(lbl_alarm, LV_SYMBOL_BELL " %d",
+        ui_lblf(lbl_alarm, LV_SYMBOL_BELL " %d",
                               act > 0 ? act : unack);
-        lv_obj_set_style_text_color(lbl_alarm, COL_ALARM_TXT, 0);
+        ui_text_color(lbl_alarm, COL_ALARM_TXT);
     } else {
-        lv_label_set_text(lbl_alarm, LV_SYMBOL_BELL);
-        lv_obj_set_style_text_color(lbl_alarm, COL_MUTED, 0);
+        ui_lbl(lbl_alarm, LV_SYMBOL_BELL);
+        ui_text_color(lbl_alarm, COL_MUTED);
     }
 
     {
@@ -577,11 +577,11 @@ static void refresh_timer_cb(lv_timer_t *t)
     wifi_icon_update();
 
     { char u[128];
-      if (usb_find(u, sizeof u)) lv_obj_remove_flag(lbl_usb, LV_OBJ_FLAG_HIDDEN);
-      else                       lv_obj_add_flag(lbl_usb, LV_OBJ_FLAG_HIDDEN); }
+      if (usb_find(u, sizeof u)) ui_hidden(lbl_usb, 0);
+      else                       ui_hidden(lbl_usb, 1); }
 
-    if (eth_present()) lv_obj_remove_flag(eth_ic, LV_OBJ_FLAG_HIDDEN);
-    else               lv_obj_add_flag(eth_ic, LV_OBJ_FLAG_HIDDEN);
+    if (eth_present()) ui_hidden(eth_ic, 0);
+    else               ui_hidden(eth_ic, 1);
 
     switch (cur_view) {
     case VIEW_DIGITAL: scr_digital_refresh(); break;
@@ -635,7 +635,7 @@ static void build_root(void)
     lv_obj_set_style_shadow_width(btn_prev, 0, 0);
     lv_obj_add_event_cb(btn_prev, group_cb, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
     lv_obj_t *lp = lv_label_create(btn_prev);
-    lv_label_set_text(lp, LV_SYMBOL_LEFT);
+    ui_lbl(lp, LV_SYMBOL_LEFT);
     lv_obj_set_style_text_color(lp, COL_TEXT, 0);
     lv_obj_center(lp);
 
@@ -657,7 +657,7 @@ static void build_root(void)
     lv_obj_set_style_shadow_width(btn_next, 0, 0);
     lv_obj_add_event_cb(btn_next, group_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
     lv_obj_t *ln = lv_label_create(btn_next);
-    lv_label_set_text(ln, LV_SYMBOL_RIGHT);
+    ui_lbl(ln, LV_SYMBOL_RIGHT);
     lv_obj_set_style_text_color(ln, COL_TEXT, 0);
     lv_obj_center(ln);
 
@@ -666,7 +666,7 @@ static void build_root(void)
      * left correctly; the live text is the same length, so nothing shifts. */
     lbl_clock = lv_label_create(bar);
     lv_obj_set_style_text_color(lbl_clock, COL_MUTED, 0);
-    lv_label_set_text(lbl_clock, "00-00-00  00:00:00");
+    ui_lbl(lbl_clock, "00-00-00  00:00:00");
     lv_obj_align(lbl_clock, LV_ALIGN_RIGHT_MID, -12, 0);
 
     /* Card link status icon: a network-node triangle image, tinted by the
@@ -678,19 +678,19 @@ static void build_root(void)
     lv_obj_align_to(rs_ic, lbl_clock, LV_ALIGN_OUT_LEFT_MID, -16, 0);
 
     lbl_alarm = lv_label_create(bar);
-    lv_label_set_text(lbl_alarm, LV_SYMBOL_BELL);
+    ui_lbl(lbl_alarm, LV_SYMBOL_BELL);
     lv_obj_set_style_text_color(lbl_alarm, COL_MUTED, 0);
     lv_obj_align_to(lbl_alarm, rs_ic, LV_ALIGN_OUT_LEFT_MID, -16, 0);
 
     /* WiFi logo (arcs), just left of the alarm bell */
     lbl_wifi = lv_label_create(bar);
-    lv_label_set_text(lbl_wifi, LV_SYMBOL_WIFI);
+    ui_lbl(lbl_wifi, LV_SYMBOL_WIFI);
     lv_obj_set_style_text_color(lbl_wifi, COL_MUTED, 0);
     lv_obj_align_to(lbl_wifi, lbl_alarm, LV_ALIGN_OUT_LEFT_MID, -14, 0);
 
     /* USB drive icon, left of WiFi; shown only when a stick is mounted */
     lbl_usb = lv_label_create(bar);
-    lv_label_set_text(lbl_usb, LV_SYMBOL_USB);
+    ui_lbl(lbl_usb, LV_SYMBOL_USB);
     lv_obj_set_style_text_color(lbl_usb, COL_ACCENT, 0);
     lv_obj_align_to(lbl_usb, lbl_wifi, LV_ALIGN_OUT_LEFT_MID, -12, 0);
     lv_obj_add_flag(lbl_usb, LV_OBJ_FLAG_HIDDEN);
@@ -748,7 +748,7 @@ static void build_root(void)
         lv_obj_add_event_cb(b, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         lv_obj_t *l = lv_label_create(b);
-        lv_label_set_text_fmt(l, "%s  %s", view_icons[i], view_names[i]);
+        ui_lblf(l, "%s  %s", view_icons[i], view_names[i]);
         lv_obj_set_style_text_color(l, i == 0 ? COL_TEXT : COL_MUTED, 0);
         lv_obj_center(l);
         nav_btns[i] = b;
@@ -786,7 +786,7 @@ void ui_init(void)
     lv_obj_align(bw, LV_ALIGN_CENTER, 0, -34);
 
     lv_obj_t *ml = lv_label_create(splash);
-    lv_label_set_text(ml, g_cfg.model);
+    ui_lbl(ml, g_cfg.model);
     lv_obj_set_style_text_font(ml, &font_units_16, 0);
     lv_obj_set_style_text_color(ml, COL_ACCENT, 0);
     lv_obj_align(ml, LV_ALIGN_CENTER, 0, 30);

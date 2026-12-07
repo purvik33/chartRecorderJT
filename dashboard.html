@@ -563,6 +563,17 @@ let curScreen="digital";
 let selBuilt=false;
 let trendStyle=localStorage.getItem("trendStyle")||"line";  // line | values | vertical
 
+/* ---------- change-only DOM writes ----------
+   Writing the same text/HTML/style again still costs the browser a layout
+   and paint; the live poll runs every second, so only touch what changed. */
+function setTxt(el,s){if(el&&el.textContent!==s)el.textContent=s;}
+function setHTML(el,h){if(el&&el._h!==h){el._h=h;el.innerHTML=h;}}
+function setSty(el,k,v){if(el&&el.style[k]!==v)el.style[k]=v;}
+/* min/max of a big array: Math.min(...a) spreads every value onto the call
+   stack and fails or crawls on long ranges */
+function arrMin(a){let m=Infinity;for(let i=0;i<a.length;i++)if(a[i]<m)m=a[i];return m;}
+function arrMax(a){let m=-Infinity;for(let i=0;i<a.length;i++)if(a[i]>m)m=a[i];return m;}
+
 /* ---------- day string ---------- */
 function today(){
   const t=new Date(),p=n=>String(n).padStart(2,"0");
@@ -582,6 +593,7 @@ function go(scr){
   document.querySelectorAll(".screen").forEach(el=>
     el.classList.toggle("active",el.id==="s-"+scr));
   closeNav();
+  if(LIVE){if(scr==="digital")updateDigital(LIVE);if(scr==="bar")updateBar(LIVE);}
   // lazy loads
   if(scr==="trend")onTrendShow();
   if(scr==="polar")onPolarShow();
@@ -611,13 +623,13 @@ async function live(){
     if(nCh!==j.ch.length){nCh=j.ch.length;buildDigital(nCh);buildBar(nCh);
       selBuilt=false;buildSelectors(j.ch);}   /* rebuild trend/polar lists too */
     updateHeader(j);
-    updateDigital(j);
-    updateBar(j);
+    if(curScreen==="digital")updateDigital(j);   /* hidden screens are not */
+    if(curScreen==="bar")updateBar(j);           /* repainted every second */
     if(curScreen==="settings")fillSettings();
   }catch(e){
-    $("clk").textContent="offline";
+    setTxt($("clk"),"offline");
     $("p-link").className="pill offline";
-    $("p-link").innerHTML="<span class='dot'></span>NO LINK";
+    setHTML($("p-link"),"<span class='dot'></span>NO LINK");
   }finally{clearTimeout(to);}
   updateHealth();
 }
@@ -638,22 +650,25 @@ function updateHealth(){
 }
 /* poll again 1 s after the previous answer: requests never pile up on a
    slow link the way a fixed setInterval does */
-async function livePoll(){await live();setTimeout(livePoll,1000);}
+async function livePoll(){await live();
+  /* a tab in the background polls every 5 s instead of every second */
+  setTimeout(livePoll,document.hidden?5000:1000);}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)live();});
 
 function updateHeader(j){
-  $("clk").textContent=j.time||"--:--:--";
-  $("fw").textContent="v"+(j.fw||"?");
+  setTxt($("clk"),j.time||"--:--:--");
+  setTxt($("fw"),"v"+(j.fw||"?"));
   // link pill
-  const pl=$("p-link");
-  pl.className="pill "+(j.link?"online":"offline");
-  pl.innerHTML=`<span class='dot'></span>${j.link?"ONLINE":"NO LINK"}`;
+  const pl=$("p-link"),pc="pill "+(j.link?"online":"offline");
+  if(pl.className!==pc)pl.className=pc;
+  setHTML(pl,`<span class='dot'></span>${j.link?"ONLINE":"NO LINK"}`);
   // alarm pill
-  const pa=$("p-alm"),n=j.alarms|0;
-  pa.className="pill alm-pill"+(n>0?"":" clear");
-  pa.textContent=n+(n===1?" alarm":" alarms");
+  const pa=$("p-alm"),n=j.alarms|0,ac="pill alm-pill"+(n>0?"":" clear");
+  if(pa.className!==ac)pa.className=ac;
+  setTxt(pa,n+(n===1?" alarm":" alarms"));
   // nav badge
   const nb=$("nav-alm");
-  nb.style.display=n>0?"flex":"none";nb.textContent=n;
+  setSty(nb,"display",n>0?"flex":"none");setTxt(nb,String(n));
 }
 
 /* ---------- Digital ---------- */
@@ -678,17 +693,18 @@ function updateDigital(j){
   j.ch.forEach((c,i)=>{
     const d=digCards[i];if(!d)return;
     const hd=d.children[0],chip=hd.children[1],val=d.children[1],sp=d.children[2];
-    hd.children[0].textContent=`CH${c.n}  ${c.tag}`;
-    chip.textContent=c.status;chip.className="chip "+chipClass(c.status);
+    setTxt(hd.children[0],`CH${c.n}  ${c.tag}`);
+    setTxt(chip,c.status);const cc="chip "+chipClass(c.status);
+    if(chip.className!==cc)chip.className=cc;
     const alm=(c.status==="HI"||c.status==="LO");
     const flt=FAULT.has(c.status);
     d.classList.toggle("alm",alm);
     d.classList.toggle("flt",flt);
-    val.innerHTML=isNum(c.status)
-      ? `${fx(c.value,c.dec)}<small>${c.unit}</small>`
-      : `<span class="fault">${c.status}</span>`;
-    sp.children[0].textContent="L "+fmtSp(c.rlo);
-    sp.children[1].textContent="H "+fmtSp(c.rhi);
+    setHTML(val,isNum(c.status)
+      ? `${fx(c.value,c.dec)}<small>${esc(c.unit)}</small>`
+      : `<span class="fault">${c.status}</span>`);
+    setTxt(sp.children[0],"L "+fmtSp(c.rlo));
+    setTxt(sp.children[1],"H "+fmtSp(c.rhi));
   });
 }
 function fmtSp(v){return (Math.abs(v)>=1000||Number.isInteger(v))?String(v):fx(v,1);}
@@ -720,24 +736,27 @@ function updateBar(j){
     const ok=isNum(c.status),alm=(c.status==="HI"||c.status==="LO");
     const col=alm?"var(--alm)":POLC[i%POLC.length];
     b.classList.toggle("alm",alm);
-    b.querySelector(".btag").textContent=`CH${c.n} ${c.tag}`;
-    const val=b.querySelector(".bval");
-    val.textContent=ok?fx(c.value,c.dec):c.status;
-    val.style.color=ok?col:"var(--mut)";
-    val.style.fontSize=ok?"22px":"15px";
-    b.querySelector(".bunit").textContent=ok?c.unit:"";
+    const q=b._q||(b._q={tag:b.querySelector(".btag"),val:b.querySelector(".bval"),
+      unit:b.querySelector(".bunit"),hi:b.querySelector(".bhi"),lo:b.querySelector(".blo"),
+      fill:b.querySelector(".bfill"),mh:b.querySelector(".bmh"),ml:b.querySelector(".bml")});
+    setTxt(q.tag,`CH${c.n} ${c.tag}`);
+    const val=q.val;
+    setTxt(val,ok?fx(c.value,c.dec):c.status);
+    setSty(val,"color",ok?col:"var(--mut)");
+    setSty(val,"fontSize",ok?"22px":"15px");
+    setTxt(q.unit,ok?c.unit:"");
     // scale ends = channel range (rlo/rhi)
-    b.querySelector(".bhi").textContent=fmtSp(c.rhi);
-    b.querySelector(".blo").textContent=fmtSp(c.rlo);
+    setTxt(q.hi,fmtSp(c.rhi));
+    setTxt(q.lo,fmtSp(c.rlo));
     const sp=(c.rhi-c.rlo)||1;
     let p=(c.value-c.rlo)/sp;p=p<0?0:p>1?1:p;
-    const f=b.querySelector(".bfill");
-    f.style.height=(ok?p*100:0)+"%";f.style.background=col;
+    const f=q.fill;
+    setSty(f,"height",(ok?Math.round(p*1000)/10:0)+"%");setSty(f,"background",col);
     // alarm-limit markers use the alarm setpoints (lo/hi)
-    const mk=(el,v)=>{if(v>c.rlo&&v<c.rhi){el.style.display="block";
-      el.style.bottom=((v-c.rlo)/sp*100)+"%";}else el.style.display="none";};
-    mk(b.querySelector(".bmh"),c.hi);
-    mk(b.querySelector(".bml"),c.lo);
+    const mk=(el,v)=>{if(v>c.rlo&&v<c.rhi){setSty(el,"display","block");
+      setSty(el,"bottom",(Math.round((v-c.rlo)/sp*1000)/10)+"%");}else setSty(el,"display","none");};
+    mk(q.mh,c.hi);
+    mk(q.ml,c.lo);
   });
 }
 
@@ -756,24 +775,65 @@ function buildSelectors(ch){
 /* ============================================================
    CSV LOADING (cached per day)
    ============================================================ */
-const csvCache={};   // day -> {rows,hdr,promise}
+const csvCache={};   // day -> {rows,hdr,size,tail,ver,promise}
+/* Load a day's CSV once; on a forced reload ask only for the bytes after
+   what we already have (HTTP Range). A full day is ~1440 rows - fetching and
+   re-parsing it every 10 s made the page stutter on tablets. c.changed tells
+   the caller whether anything new arrived, so an unchanged chart is not
+   redrawn at all. */
 async function loadCsv(day,force){
   day=day||today();
   const c=csvCache[day]||(csvCache[day]={});
-  if(!force&&c.rows)return c;
-  if(!force&&c.promise)return c.promise;
+  if(!force&&c.rows){c.changed=false;return c;}
+  if(c.promise&&c.busy)return c.promise;
+  c.busy=true;
   c.promise=(async()=>{
+    c.changed=false;
     try{
-      const r=await fetch(`/logs/${day}.csv`);
+      const incr=!!(c.rows&&c.size>0);
+      const r=await fetch(`/logs/${day}.csv`,incr?{headers:{Range:`bytes=${c.size}-`}}:{});
       if(!r.ok)throw 0;
+      const fsz=parseInt(r.headers.get("X-File-Size")||"-1",10);
       const txt=await r.text();
-      const lines=txt.trim().split("\n").filter(l=>l.length);
-      const hdr=lines.shift().split(",");
-      c.rows=lines.map(l=>l.split(","));c.hdr=hdr;
-    }catch(e){c.rows=[];c.hdr=null;}
+      if(incr&&r.status===206&&!(fsz>=0&&fsz<c.size)){
+        if(txt.length){
+          const parts=(c.tail+txt).split("\n");
+          c.tail=parts.pop();                         // unfinished row: next time
+          for(const l of parts){if(l.length&&!/^timestamp/.test(l))c.rows.push(l.replace(/\r$/,"").split(","));}
+          c.size=fsz>=0?fsz:c.size+txt.length;
+          if(parts.length){c.changed=true;c.ver=(c.ver|0)+1;}
+        }
+      }else{                                          // first load or file replaced
+        const parts=txt.split("\n");
+        c.tail=parts.pop();
+        const lines=parts.map(l=>l.replace(/\r$/,"")).filter(l=>l.length);
+        const hdr=lines.length?lines.shift().split(","):null;
+        c.rows=lines.map(l=>l.split(","));c.hdr=hdr;
+        c.size=fsz>=0?fsz:txt.length;
+        c.changed=true;c.ver=(c.ver|0)+1;
+      }
+    }catch(e){if(!c.rows){c.rows=[];c.hdr=null;c.size=0;c.tail="";}}
+    c.busy=false;
     return c;
   })();
   return c.promise;
+}
+
+/* Reduce a series to what the screen can show: per pixel column keep the
+   first, lowest, highest and last sample, so spikes are never lost but a
+   week of 1 s data still draws as fast as a few hundred points. */
+function decimate(pts,cols){
+  if(pts.length<=cols*4)return pts;
+  const out=[],n=pts.length,per=n/cols;
+  for(let b=0;b<cols;b++){
+    const a=Math.floor(b*per),e=Math.min(n,Math.floor((b+1)*per));
+    if(e<=a)continue;
+    let mn=a,mx=a;
+    for(let k=a+1;k<e;k++){if(pts[k].v<pts[mn].v)mn=k;if(pts[k].v>pts[mx].v)mx=k;}
+    const ids=[a,mn,mx,e-1].sort((p,q)=>p-q);
+    let last=-1;for(const k of ids)if(k!==last){out.push(pts[k]);last=k;}
+  }
+  return out;
 }
 
 /* extract series for channel index i => [{t,v}] using numeric samples */
@@ -800,17 +860,22 @@ async function onTrendShow(){
   if(dayList&&dayList.length&&!dayList.includes($("trend-day").value))
     $("trend-day").value=nearestDay($("trend-day").value);
   if($("trend-sel").value==="")return;
-  await loadTrend();
+  await loadTrend("redraw");
 }
 $("trend-sel").onchange=loadTrend;
 $("trend-reload").onclick=()=>loadTrend(true);
 $("trend-day").onchange=()=>{const d=nearestDay($("trend-day").value);
   if(d!==$("trend-day").value)$("trend-day").value=d;loadTrend(true);};
 
+let trendKey="";
 async function loadTrend(force){
   const i=parseInt($("trend-sel").value||"0",10);
   const day=$("trend-day").value||today();
   const c=await loadCsv(day,force===true);
+  /* same day, channel, style and data as on screen: nothing to redraw */
+  const key=`${day}|${i}|${trendStyle}|${c.ver|0}|${$("trend-cv").clientWidth}`;
+  if(key===trendKey&&force!=="redraw")return;
+  trendKey=key;
   if(trendStyle==="values")buildTrendValues(c);
   if(!c.rows||!c.rows.length){
     TP=[];drawTrendEmpty("No stored samples for "+day+".");
@@ -822,7 +887,7 @@ async function loadTrend(force){
   tpTag=(c.hdr&&c.hdr[1+2*i])?c.hdr[1+2*i]:(LIVE&&LIVE.ch[i]?LIVE.ch[i].tag:"");
   if(!TP.length){drawTrendEmpty("No valid samples for this channel on "+day+".");
     $("trend-stats").textContent="";return;}
-  let lo=Math.min(...TP.map(p=>p.v)),hi=Math.max(...TP.map(p=>p.v));
+  const tpv=TP.map(p=>p.v);let lo=arrMin(tpv),hi=arrMax(tpv);
   if(hi-lo<1e-6){lo-=1;hi+=1;}
   const pad=(hi-lo)*0.08;tpl=lo-pad;tph=hi+pad;
   const avg=TP.reduce((a,p)=>a+p.v,0)/TP.length;
@@ -841,10 +906,20 @@ function drawTrendEmpty(msg){
   x.clearRect(0,0,W,H);x.fillStyle="#8fa3b8";x.font="14px system-ui";
   x.textAlign="center";x.fillText(msg,W/2,H/2);
 }
+let trendBase=null;          /* the chart without hover marks, for fast hover */
 function drawTrend(hov){
   const cv=$("trend-cv"),r=window.devicePixelRatio||1,
     W=cv.clientWidth,H=cv.clientHeight;
-  cv.width=W*r;cv.height=H*r;const x=cv.getContext("2d");x.scale(r,r);
+  /* hover: put the cached chart back and draw only the marker */
+  if(hov!=null&&trendBase&&trendBase.width===Math.round(W*r)&&
+     trendBase.height===Math.round(H*r)&&cv.width===trendBase.width&&
+     trendStyle!=="vertical"&&TP.length){
+    const x=cv.getContext("2d");
+    x.setTransform(1,0,0,1,0,0);x.clearRect(0,0,cv.width,cv.height);
+    x.drawImage(trendBase,0,0);x.setTransform(r,0,0,r,0,0);
+    drawTrendHover(x,W,H,hov);return;
+  }
+  cv.width=Math.round(W*r);cv.height=Math.round(H*r);const x=cv.getContext("2d");x.scale(r,r);
   x.clearRect(0,0,W,H);
   if(!TP.length){drawTrendEmpty("No data.");return;}
   if(trendStyle==="vertical"){drawTrendVert(x,W,H);return;}
@@ -857,9 +932,21 @@ function drawTrend(hov){
   for(let k=0;k<=5;k++){const idx=Math.round((n-1)*k/5);
     if(TP[idx])x.fillText(TP[idx].t,L+pw*k/5,H-12);}
   x.strokeStyle="#4fc3f7";x.lineWidth=2;x.beginPath();
-  TP.forEach((p,k)=>{const px=L+pw*k/Math.max(1,n-1),
-    py=T+ph*(1-(p.v-tpl)/(tph-tpl));k?x.lineTo(px,py):x.moveTo(px,py);});
+  /* plot index positions of the decimated points (keeps x = sample order) */
+  const idx=TP.map((p,k)=>k);
+  const dp=decimate(TP.map((p,k)=>({v:p.v,k})),Math.max(50,Math.round(pw)));
+  dp.forEach((p,j)=>{const px=L+pw*p.k/Math.max(1,n-1),
+    py=T+ph*(1-(p.v-tpl)/(tph-tpl));j?x.lineTo(px,py):x.moveTo(px,py);});
   x.stroke();
+  void idx;
+  /* keep this frame for hover redraws */
+  if(!trendBase)trendBase=document.createElement("canvas");
+  trendBase.width=cv.width;trendBase.height=cv.height;
+  trendBase.getContext("2d").drawImage(cv,0,0);
+  drawTrendHover(x,W,H,hov);
+}
+function drawTrendHover(x,W,H,hov){
+  const L=60,R=18,T=18,B=36,pw=W-L-R,ph=H-T-B,n=TP.length;
   if(hov!=null&&TP[hov]){
     const px=L+pw*hov/Math.max(1,n-1),py=T+ph*(1-(TP[hov].v-tpl)/(tph-tpl));
     x.strokeStyle="rgba(79,195,247,.4)";x.lineWidth=1;x.beginPath();
@@ -875,6 +962,7 @@ function drawTrend(hov){
 }
 /* vertical style: time runs top->bottom, value across (paper-recorder look) */
 function drawTrendVert(x,W,H){
+  trendBase=null;
   const L=56,R=18,T=26,B=22,pw=W-L-R,ph=H-T-B,n=TP.length;
   $("tip").style.display="none";
   x.strokeStyle="#24405c";x.fillStyle="#8fa3b8";x.font="12px system-ui";x.lineWidth=1;
@@ -885,8 +973,9 @@ function drawTrendVert(x,W,H){
   for(let k=0;k<=6;k++){const idx=Math.round((n-1)*k/6);
     if(TP[idx])x.fillText(TP[idx].t,L-8,T+ph*k/6+4);}
   x.strokeStyle="#4fc3f7";x.lineWidth=2;x.beginPath();
-  TP.forEach((p,k)=>{const py=T+ph*k/Math.max(1,n-1),
-    px=L+pw*(p.v-tpl)/(tph-tpl);k?x.lineTo(px,py):x.moveTo(px,py);});
+  const dv=decimate(TP.map((p,k)=>({v:p.v,k})),Math.max(50,Math.round(ph)));
+  dv.forEach((p,j)=>{const py=T+ph*p.k/Math.max(1,n-1),
+    px=L+pw*(p.v-tpl)/(tph-tpl);j?x.lineTo(px,py):x.moveTo(px,py);});
   x.stroke();
 }
 /* right-side channel values table (logger style) for the 'values' layout */
@@ -900,7 +989,7 @@ function buildTrendValues(c){
     const dc=(LIVE&&LIVE.ch[i])?LIVE.ch[i].dec:1;
     let mn="–",mx="–",av="–";
     if(s.length){const vs=s.map(p=>p.v);
-      mn=fx(Math.min(...vs),dc);mx=fx(Math.max(...vs),dc);
+      mn=fx(arrMin(vs),dc);mx=fx(arrMax(vs),dc);
       av=fx(vs.reduce((a,b)=>a+b,0)/vs.length,dc);}
     const cur=(LIVE&&LIVE.ch[i]&&isNum(LIVE.ch[i].status))
       ?fx(LIVE.ch[i].value,dc):"–";
@@ -916,15 +1005,21 @@ function buildTrendValues(c){
 }
 function applyTrendStyle(){
   $("trend-card").classList.toggle("tv",trendStyle==="values");
-  if(curScreen==="trend")loadTrend();
+  if(curScreen==="trend")loadTrend("redraw");
 }
 /* trend style is now edited from Settings > Display (see renderDisplay) */
-$("trend-cv").onmousemove=e=>{
+let hovReq=0,hovIdx=null;
+function trendPoint(clientX){
   if(!TP.length)return;
   const rc=$("trend-cv").getBoundingClientRect(),L=60,pw=rc.width-60-18;
-  let i=Math.round((e.clientX-rc.left-L)/pw*(TP.length-1));
-  if(i>=0&&i<TP.length)drawTrend(i);
-};
+  let i=Math.round((clientX-rc.left-L)/pw*(TP.length-1));
+  if(i<0||i>=TP.length)return;
+  hovIdx=i;
+  /* many move events per frame: draw once per animation frame */
+  if(!hovReq)hovReq=requestAnimationFrame(()=>{hovReq=0;drawTrend(hovIdx);});
+}
+$("trend-cv").onmousemove=e=>trendPoint(e.clientX);
+$("trend-cv").addEventListener("touchmove",e=>{if(e.touches[0])trendPoint(e.touches[0].clientX);},{passive:true});
 $("trend-cv").onmouseleave=()=>drawTrend(null);
 
 /* ============================================================
@@ -936,9 +1031,9 @@ async function onPolarShow(){
   if(dayList&&dayList.length&&!dayList.includes($("polar-day").value))
     $("polar-day").value=nearestDay($("polar-day").value);
   tickPolarClock();
-  await loadPolar();
+  await loadPolar("redraw");
 }
-$("polar-sel").onchange=loadPolar;
+$("polar-sel").onchange=()=>loadPolar();
 $("polar-reload").onclick=()=>loadPolar(true);
 $("polar-day").onchange=()=>{const d=nearestDay($("polar-day").value);
   if(d!==$("polar-day").value)$("polar-day").value=d;tickPolarClock();loadPolar(true);};
@@ -947,9 +1042,13 @@ function minutesOfDay(fullHHMMSS){
   const p=fullHHMMSS.split(":");
   return (+p[0])*60+(+p[1])+(+(p[2]||0))/60;
 }
+let polarKey="";
 async function loadPolar(force){
   const day=$("polar-day").value||today();
   const c=await loadCsv(day,force===true);
+  const key=`${day}|${$("polar-sel").value}|${c.ver|0}|${$("polar-cv").clientWidth}`;
+  if(key===polarKey&&force!=="redraw")return;   /* nothing new to draw */
+  polarKey=key;
   if(!c.rows||!c.rows.length){drawPolar(null);return;}
   drawPolar(c);
 }
@@ -1004,29 +1103,32 @@ function drawPolar(c){
     let lo,hi;
     if(LIVE&&LIVE.ch[i]&&LIVE.ch[i].rhi>LIVE.ch[i].rlo){
       lo=LIVE.ch[i].rlo;hi=LIVE.ch[i].rhi;
-    }else{lo=Math.min(...s.map(p=>p.v));hi=Math.max(...s.map(p=>p.v));
+    }else{const sv=s.map(p=>p.v);lo=arrMin(sv);hi=arrMax(sv);
       if(hi-lo<1e-6){lo-=1;hi+=1;}}
     const col=POLC[i%POLC.length];
     const pt=p=>{let f=(p.v-lo)/(hi-lo);f=f<0?0:f>1?1:f;
       const rad=rin+f*(R-rin);
       const ang=-Math.PI/2+minutesOfDay(p.full)/1440*2*Math.PI;
       return[cx+Math.cos(ang)*rad,cy+Math.sin(ang)*rad];};
-    // glowing trace
+    // glowing trace: a wide faint stroke under the line looks the same as
+    // shadowBlur but costs almost nothing (blur on a 1440-point path
+    // took hundreds of ms per redraw on tablets)
     if(s.length>=2){
-      x.strokeStyle=col;x.lineWidth=2.6;
-      x.shadowColor=col;x.shadowBlur=6;x.beginPath();
-      s.forEach((p,k)=>{const q=pt(p);k?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1]);});
-      x.stroke();x.shadowBlur=0;
+      const ds=decimate(s,Math.max(360,Math.round(2*Math.PI*R)));
+      const path=new Path2D();
+      ds.forEach((p,k)=>{const q=pt(p);k?path.lineTo(q[0],q[1]):path.moveTo(q[0],q[1]);});
+      x.strokeStyle=col;x.globalAlpha=.22;x.lineWidth=7;x.stroke(path);
+      x.globalAlpha=1;x.lineWidth=2.4;x.stroke(path);
     }
     // dot at the latest sample
     const last=pt(s[s.length-1]);
-    x.fillStyle=col;x.shadowColor=col;x.shadowBlur=8;
-    x.beginPath();x.arc(last[0],last[1],3.4,0,7);x.fill();x.shadowBlur=0;
+    x.fillStyle=col;x.globalAlpha=.3;x.beginPath();x.arc(last[0],last[1],7,0,7);x.fill();
+    x.globalAlpha=1;x.beginPath();x.arc(last[0],last[1],3.4,0,7);x.fill();
     const tag=(LIVE&&LIVE.ch[i])?LIVE.ch[i].tag:"";
     const unit=(LIVE&&LIVE.ch[i])?LIVE.ch[i].unit:"";
     const dc=(LIVE&&LIVE.ch[i])?LIVE.ch[i].dec:1;
     const vs=s.map(p=>p.v);
-    const vmn=Math.min(...vs),vmx=Math.max(...vs),
+    const vmn=arrMin(vs),vmx=arrMax(vs),
           vav=vs.reduce((a,b)=>a+b,0)/vs.length;
     const cur=(LIVE&&LIVE.ch[i]&&isNum(LIVE.ch[i].status))
       ?fx(LIVE.ch[i].value,dc):"–";
@@ -1961,6 +2063,7 @@ window.addEventListener("resize",()=>{
    POLAR CENTRE CLOCK (live, ticks every second)
    ============================================================ */
 function tickPolarClock(){
+  if(document.hidden||curScreen!=="polar")return;
   const p=n=>String(n).padStart(2,"0"),tEl=$("pol-t");
   const sel=($("polar-day")&&$("polar-day").value)||today();
   if(sel===today()){const t=new Date();tEl.style.fontSize="27px";
@@ -1975,12 +2078,16 @@ function tickPolarClock(){
 $("trend-day").value=$("trend-day").value||today();
 $("polar-day").value=$("polar-day").value||today();
 ensureDays();   // fetch available days -> sets min/max limits on the date pickers
-live();
 livePoll();                         // auto-refresh header/digital/bar every second
 tickPolarClock();
 setInterval(tickPolarClock,1000);
 // pull newly-logged samples into the polar dial while it is visible (today only)
-setInterval(()=>{if(curScreen==="polar"&&(($("polar-day").value||today())===today()))loadPolar(true);},10000);
+setInterval(()=>{if(!document.hidden&&curScreen==="polar"&&(($("polar-day").value||today())===today()))loadPolar(true);},10000);
+// today's trend follows new rows too (fetches only what was appended)
+setInterval(()=>{if(!document.hidden&&curScreen==="trend"&&(($("trend-day").value||today())===today()))loadTrend(true);},15000);
+// redraw charts once after a resize settles (not on every resize event)
+let rsT=0;window.addEventListener("resize",()=>{clearTimeout(rsT);rsT=setTimeout(()=>{
+  if(curScreen==="trend")loadTrend("redraw");if(curScreen==="polar")loadPolar("redraw");},200);});
 </script>
 </body>
 </html>

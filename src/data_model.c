@@ -67,6 +67,24 @@ int data_live_get(int ch, time_t t, float *v)
     return ok;
 }
 
+void data_live_copy(int ch0, int n, time_t t0, int secs, float *val, uint8_t *ok)
+{
+    if (secs > LIVE_SECS) secs = LIVE_SECS;
+    data_lock();
+    for (int k = 0; k < secs; k++) {
+        time_t t = t0 + k;
+        int s = (int)(t % LIVE_SECS);
+        int here = (lv_t[s] == t);
+        for (int c = 0; c < n; c++) {
+            int ch = ch0 + c;
+            int o  = (here && ch >= 0 && ch < CH_TOTAL && lv_ok[ch][s]);
+            ok[c * secs + k]  = (uint8_t)o;
+            val[c * secs + k] = o ? lv_val[ch][s] : 0.0f;
+        }
+    }
+    data_unlock();
+}
+
 typedef struct {
     const char *prefix;
     const char *unit;

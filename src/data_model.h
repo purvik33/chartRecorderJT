@@ -94,5 +94,8 @@ void data_sim_step(void);   /* fake data generator (simulator source) */
 void data_live_push(void);  /* called ~1 Hz by the acquisition thread */
 /* value of channel ch at absolute second t; returns 1 if present */
 int  data_live_get(int ch, time_t t, float *v);
+/* copy channels [ch0, ch0+n) for the seconds [t0, t0+secs) out of the live
+ * ring under ONE lock: val/ok are [n][secs], ok = 0 where no sample */
+void data_live_copy(int ch0, int n, time_t t0, int secs, float *val, uint8_t *ok);
 
 #endif

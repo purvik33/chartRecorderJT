@@ -195,15 +195,15 @@ static void load_day(void)
     if (p_day_off == 0) {
         time_t now = time(NULL);
         struct tm tm = loc_tm(now);
-        lv_label_set_text_fmt(lbl_date, "Today %02d-%02d-%04d",
+        ui_lblf(lbl_date, "Today %02d-%02d-%04d",
                               tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900);
-        lv_label_set_text_fmt(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
+        ui_lblf(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
     } else {
-        lv_label_set_text_fmt(lbl_date, "%02d-%02d-%04d",
+        ui_lblf(lbl_date, "%02d-%02d-%04d",
                               dt.tm_mday, dt.tm_mon + 1, dt.tm_year + 1900);
-        lv_label_set_text(lbl_hub_t, "history");
+        ui_lbl(lbl_hub_t, "history");
     }
-    lv_label_set_text_fmt(lbl_hub_d, "%02d-%02d", dt.tm_mday, dt.tm_mon + 1);
+    ui_lblf(lbl_hub_d, "%02d-%02d", dt.tm_mday, dt.tm_mon + 1);
     lv_obj_align_to(lbl_hub_t, canvas, LV_ALIGN_CENTER, 0, -8);
     lv_obj_align_to(lbl_hub_d, canvas, LV_ALIGN_CENTER, 0, 10);
 
@@ -224,15 +224,15 @@ static void load_day(void)
         if (n > 0) {
             int dc = ch_dec(&g_ch[base + c]);
             char bav[16], bmn[16], bmx[16];
-            lv_label_set_text_fmt(lbl_pavg[c], "%s %s",
+            ui_lblf(lbl_pavg[c], "%s %s",
                 disp_str(bav, sizeof bav, (double)(sum / (float)n), dc),
                 g_ch[base + c].unit);
-            lv_label_set_text_fmt(lbl_pmm[c], "Min %s  Max %s",
+            ui_lblf(lbl_pmm[c], "Min %s  Max %s",
                 disp_str(bmn, sizeof bmn, (double)mn, dc),
                 disp_str(bmx, sizeof bmx, (double)mx, dc));
         } else {
-            lv_label_set_text(lbl_pavg[c], "no data");
-            lv_label_set_text(lbl_pmm[c], "");
+            ui_lbl(lbl_pavg[c], "no data");
+            ui_lbl(lbl_pmm[c], "");
         }
     }
     data_unlock();
@@ -298,13 +298,13 @@ void scr_polar_build(lv_obj_t *parent)
     lv_obj_set_style_text_font(lbl_hub_t, &font_units_16, 0);
     lv_obj_set_style_text_color(lbl_hub_t, COL_TEXT, 0);
     lv_obj_align_to(lbl_hub_t, canvas, LV_ALIGN_CENTER, 0, -8);
-    lv_label_set_text(lbl_hub_t, "--:--");
+    ui_lbl(lbl_hub_t, "--:--");
 
     lbl_hub_d = lv_label_create(parent);
     lv_obj_set_style_text_font(lbl_hub_d, &font_units_12, 0);
     lv_obj_set_style_text_color(lbl_hub_d, COL_MUTED, 0);
     lv_obj_align_to(lbl_hub_d, canvas, LV_ALIGN_CENTER, 0, 10);
-    lv_label_set_text(lbl_hub_d, "--");
+    ui_lbl(lbl_hub_d, "--");
 
     /* hour labels placed cleanly around the dial rim
      * (dial centre in content coords: 204,192 / rim radius 172) */
@@ -313,7 +313,7 @@ void scr_polar_build(lv_obj_t *parent)
     static const int hy[4] = { 2, 184, 368, 184 };
     for (int i = 0; i < 4; i++) {
         lv_obj_t *l = lv_label_create(parent);
-        lv_label_set_text(l, htxt[i]);
+        ui_lbl(l, htxt[i]);
         lv_obj_set_style_text_font(l, &font_units_14, 0);
         lv_obj_set_style_text_color(l, COL_MUTED, 0);
         lv_obj_set_pos(l, hx[i], hy[i]);
@@ -339,7 +339,7 @@ void scr_polar_build(lv_obj_t *parent)
     lv_obj_set_style_shadow_width(bp, 0, 0);
     lv_obj_add_event_cb(bp, pprev_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *bpl = lv_label_create(bp);
-    lv_label_set_text(bpl, LV_SYMBOL_LEFT);
+    ui_lbl(bpl, LV_SYMBOL_LEFT);
     lv_obj_set_style_text_color(bpl, COL_TEXT, 0);
     lv_obj_center(bpl);
 
@@ -347,7 +347,7 @@ void scr_polar_build(lv_obj_t *parent)
     lv_obj_set_style_text_font(lbl_date, &font_units_14, 0);
     lv_obj_set_style_text_color(lbl_date, COL_TEXT, 0);
     lv_obj_align(lbl_date, LV_ALIGN_TOP_LEFT, 42, 7);
-    lv_label_set_text(lbl_date, "Today");
+    ui_lbl(lbl_date, "Today");
 
     lv_obj_t *bn = lv_button_create(info);
     lv_obj_set_size(bn, 34, 30);
@@ -358,7 +358,7 @@ void scr_polar_build(lv_obj_t *parent)
     lv_obj_set_style_shadow_width(bn, 0, 0);
     lv_obj_add_event_cb(bn, pnext_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *bnl = lv_label_create(bn);
-    lv_label_set_text(bnl, LV_SYMBOL_RIGHT);
+    ui_lbl(bnl, LV_SYMBOL_RIGHT);
     lv_obj_set_style_text_color(bnl, COL_TEXT, 0);
     lv_obj_center(bnl);
 
@@ -381,19 +381,19 @@ void scr_polar_build(lv_obj_t *parent)
 
         lbl_ptag[i] = lv_label_create(tile);
         data_lock();
-        lv_label_set_text_fmt(lbl_ptag[i], "CH%d %s", base + i + 1,
+        ui_lblf(lbl_ptag[i], "CH%d %s", base + i + 1,
                               g_ch[base + i].tag);
         data_unlock();
         lv_obj_set_style_text_font(lbl_ptag[i], &font_units_12, 0);
         lv_obj_align(lbl_ptag[i], LV_ALIGN_TOP_LEFT, 0, 0);
 
         lbl_pavg[i] = lv_label_create(tile);
-        lv_label_set_text(lbl_pavg[i], "-");
+        ui_lbl(lbl_pavg[i], "-");
         lv_obj_set_style_text_font(lbl_pavg[i], &font_units_16, 0);
         lv_obj_align(lbl_pavg[i], LV_ALIGN_LEFT_MID, 0, 4);
 
         lbl_pmm[i] = lv_label_create(tile);
-        lv_label_set_text(lbl_pmm[i], "");
+        ui_lbl(lbl_pmm[i], "");
         lv_obj_set_style_text_font(lbl_pmm[i], &font_units_12, 0);
         lv_obj_align(lbl_pmm[i], LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
@@ -412,7 +412,7 @@ void scr_polar_refresh(void)
     /* Cheap, every tick: just the hub clock text. No canvas work. */
     time_t now = time(NULL);
     struct tm tm = loc_tm(now);
-    lv_label_set_text_fmt(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
+    ui_lblf(lbl_hub_t, "%02d:%02d", tm.tm_hour, tm.tm_min);
 
     /* Heavy path - re-read the day, fold in live samples, recompute stats and
      * re-rasterise the whole dial - only every 5 s (10 x 500 ms ticks).

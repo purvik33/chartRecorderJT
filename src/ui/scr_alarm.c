@@ -38,6 +38,10 @@ static int         hist_n;
 static event_rec_t evts[HREC_MAX];   /* event audit rows (mode 2) */
 static int         evt_n;
 static int         page;
+/* what the Current table shows now: the 500 ms refresh redraws the table
+ * only when the alarm list (or the page) really changed */
+static alarm_evt_t shown_evt[CUR_MAX];
+static int         shown_n = -1, shown_page = -1, shown_valid;
 
 static void render_page(void);
 
@@ -96,6 +100,12 @@ static void render_page(void)
 
     table_setup();
     lv_table_set_row_count(table, (uint32_t)(cnt + 1));
+    if (mode == 0) {
+        memcpy(shown_evt, cur_evt, sizeof(cur_evt[0]) * (size_t)cur_n);
+        shown_n = cur_n; shown_page = page; shown_valid = 1;
+    } else {
+        shown_valid = 0;
+    }
 
     static const char *type_txt[] = { "HIGH", "LOW", "COMM", "OPEN" };
     char b[24];
@@ -156,9 +166,9 @@ static void render_page(void)
     }
 
     /* pager controls */
-    if (total == 0) lv_label_set_text(lbl_page, mode == 2 ? "No events"
+    if (total == 0) ui_lbl(lbl_page, mode == 2 ? "No events"
                                                           : "No alarms");
-    else lv_label_set_text_fmt(lbl_page, "Page %d / %d   (%d)",
+    else ui_lblf(lbl_page, "Page %d / %d   (%d)",
                                page + 1, pages, total);
     if (page <= 0)        lv_obj_add_state(btn_pp, LV_STATE_DISABLED);
     else                  lv_obj_remove_state(btn_pp, LV_STATE_DISABLED);
@@ -168,9 +178,12 @@ static void render_page(void)
 
 static void fill_current(void)
 {
-    lv_label_set_text_fmt(lbl_summary, "Active: %d   Unack: %d",
+    ui_lblf(lbl_summary, "Active: %d   Unack: %d",
                           alarm_active_count(), alarm_unacked_count());
     cur_n = alarm_get_history(cur_evt, CUR_MAX);   /* newest first */
+    if (shown_valid && cur_n == shown_n && page == shown_page &&
+        !memcmp(cur_evt, shown_evt, sizeof(cur_evt[0]) * (size_t)cur_n))
+        return;                                   /* nothing new to draw */
     render_page();
 }
 
@@ -188,7 +201,7 @@ static void set_day_label(lv_obj_t *lbl, const char *prefix, int off)
 {
     time_t ds = day_start(off);
     struct tm dt = loc_tm(ds);
-    lv_label_set_text_fmt(lbl, "%s %02d-%02d-%02d", prefix,
+    ui_lblf(lbl, "%s %02d-%02d-%02d", prefix,
                           dt.tm_mday, dt.tm_mon + 1, (dt.tm_year + 1900) % 100);
 }
 
@@ -310,7 +323,7 @@ static lv_obj_t *small_btn(lv_obj_t *parent, const char *txt,
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, txt);
+    ui_lbl(l, txt);
     lv_obj_set_style_text_font(l, &font_units_14, 0);
     lv_obj_set_style_text_color(l, COL_TEXT, 0);
     lv_obj_center(l);
@@ -319,6 +332,7 @@ static lv_obj_t *small_btn(lv_obj_t *parent, const char *txt,
 
 void scr_alarm_build(lv_obj_t *parent)
 {
+    shown_valid = 0;   /* a new table: draw it on the first refresh */
     lv_obj_t *top = lv_obj_create(parent);
     lv_obj_set_size(top, LV_PCT(100), 44);
     lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
@@ -372,7 +386,7 @@ void scr_alarm_build(lv_obj_t *parent)
     lv_obj_set_style_shadow_width(btn_ack, 0, 0);
     lv_obj_add_event_cb(btn_ack, ack_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *bl = lv_label_create(btn_ack);
-    lv_label_set_text(bl, LV_SYMBOL_OK "  Acknowledge all");
+    ui_lbl(bl, LV_SYMBOL_OK "  Acknowledge all");
     lv_obj_set_style_text_font(bl, &font_units_14, 0);
     lv_obj_set_style_text_color(bl, COL_TEXT, 0);
     lv_obj_center(bl);
@@ -407,7 +421,7 @@ void scr_alarm_build(lv_obj_t *parent)
 
     btn_pp = small_btn(pager_bar, LV_SYMBOL_LEFT, ppage_cb, NULL, 64);
     lbl_page = lv_label_create(pager_bar);
-    lv_label_set_text(lbl_page, "Page 1 / 1");
+    ui_lbl(lbl_page, "Page 1 / 1");
     lv_obj_set_style_text_font(lbl_page, &font_units_14, 0);
     lv_obj_set_style_text_color(lbl_page, COL_TEXT, 0);
     lv_obj_set_width(lbl_page, 180);

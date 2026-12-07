@@ -38,17 +38,17 @@ static void pop_fill(void)
     snap = g_ch[pop_ch];
     data_unlock();
 
-    lv_label_set_text_fmt(pop_title, "CH%d  %s", pop_ch + 1, snap.tag);
+    ui_lblf(pop_title, "CH%d  %s", pop_ch + 1, snap.tag);
 
     if (snap.status == CH_OK || snap.status == CH_ALM_HI ||
         snap.status == CH_ALM_LO)
     {   char vb[16];
-        lv_label_set_text_fmt(pop_val, "%s %s",
+        ui_lblf(pop_val, "%s %s",
             disp_str(vb, sizeof vb, (double)snap.value, ch_dec(&snap)),
             snap.unit);
     }
     else
-        lv_label_set_text(pop_val,
+        ui_lbl(pop_val,
             snap.status == CH_SKIP  ? "SKIP"  :
             snap.status == CH_UNDER ? "UNDER" :
             snap.status == CH_OVER  ? "OVER"  :
@@ -61,13 +61,15 @@ static void pop_fill(void)
     float vmin = 0, vmax = 0, vsum = 0;
     int vany = 0, vcnt = 0;
 
+    static float   lval[POP_SPAN];
+    static uint8_t lok[POP_SPAN];
+    data_live_copy(pop_ch, 1, now - POP_SPAN + 1, POP_SPAN, lval, lok);
     for (int p = 0; p < POP_PTS; p++) {
         float sum = 0;
         int n = 0;
         for (int k = 0; k < 2; k++) {
-            time_t ts = now - POP_SPAN + 1 + p * 2 + k;
-            float v;
-            if (data_live_get(pop_ch, ts, &v)) { sum += v; n++; }
+            int i = p * 2 + k;
+            if (i < POP_SPAN && lok[i]) { sum += lval[i]; n++; }
         }
         have[p] = (uint8_t)(n > 0);
         if (n > 0) {
@@ -85,8 +87,8 @@ static void pop_fill(void)
     if (sp < 1e-6f) { vmin -= 1.0f; vmax += 1.0f; sp = 2.0f; }
     float lo = vmin - sp * 0.10f, hi = vmax + sp * 0.10f;
 
-    lv_label_set_text_fmt(pop_yhi, "%g", (double)hi);
-    lv_label_set_text_fmt(pop_ylo, "%g", (double)lo);
+    ui_lblf(pop_yhi, "%g", (double)hi);
+    ui_lblf(pop_ylo, "%g", (double)lo);
 
     for (int p = 0; p < POP_PTS; p++)
         lv_chart_set_value_by_id(pop_chart, pop_ser, (uint32_t)p,
@@ -97,14 +99,14 @@ static void pop_fill(void)
     if (vcnt > 0) {
         int dc = ch_dec(&snap);
         char bmn[16], bmx[16], bav[16];
-        lv_label_set_text_fmt(pop_stats,
+        ui_lblf(pop_stats,
             "Last 10 min      Min %s     Max %s     Avg %s  %s",
             disp_str(bmn, sizeof bmn, (double)vmin, dc),
             disp_str(bmx, sizeof bmx, (double)vmax, dc),
             disp_str(bav, sizeof bav, (double)(vsum / (float)vcnt), dc), snap.unit);
     }
     else
-        lv_label_set_text(pop_stats, "Last 10 min - no data yet");
+        ui_lbl(pop_stats, "Last 10 min - no data yet");
 }
 
 static void pop_tick(lv_timer_t *t)
@@ -188,7 +190,7 @@ static void pop_open(lv_obj_t *parent, int ch)
     lv_obj_set_style_shadow_width(close, 0, 0);
     lv_obj_add_event_cb(close, pop_close_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *cl = lv_label_create(close);
-    lv_label_set_text(cl, LV_SYMBOL_CLOSE);
+    ui_lbl(cl, LV_SYMBOL_CLOSE);
     lv_obj_set_style_text_color(cl, COL_TEXT, 0);
     lv_obj_center(cl);
 
@@ -314,7 +316,7 @@ void scr_digital_refresh(void)
         data_unlock();
         channel_t *c = &snap;
 
-        lv_label_set_text_fmt(t->lbl_tag, "CH%d  %s", base + i + 1, c->tag);
+        ui_lblf(t->lbl_tag, "CH%d  %s", base + i + 1, c->tag);
         /* show a setpoint only when it is enabled (inside the range); the
          * default alm_lo = lo-1 means "disabled". Use the channel's decimals
          * so it matches the value above (bar hides disabled markers too). */
@@ -322,15 +324,15 @@ void scr_digital_refresh(void)
             char b[24];
             if (c->alm_lo > c->lo && c->alm_lo < c->hi) {
                 disp_str(b, sizeof(b), (double)c->alm_lo, ch_dec(c));
-                lv_label_set_text_fmt(t->lbl_sp_l, "L: %s", b);
+                ui_lblf(t->lbl_sp_l, "L: %s", b);
             } else {
-                lv_label_set_text(t->lbl_sp_l, "L: --");
+                ui_lbl(t->lbl_sp_l, "L: --");
             }
             if (c->alm_hi > c->lo && c->alm_hi < c->hi) {
                 disp_str(b, sizeof(b), (double)c->alm_hi, ch_dec(c));
-                lv_label_set_text_fmt(t->lbl_sp_h, "H: %s", b);
+                ui_lblf(t->lbl_sp_h, "H: %s", b);
             } else {
-                lv_label_set_text(t->lbl_sp_h, "H: --");
+                ui_lbl(t->lbl_sp_h, "H: --");
             }
         }
 
@@ -349,41 +351,41 @@ void scr_digital_refresh(void)
                            vcol = COL_ALARM_TXT;                   break;
             default:                                              break;
             }
-            lv_label_set_text(t->lbl_value, vtxt);
-            lv_obj_set_style_bg_color(t->tile, COL_PANEL, 0);
-            lv_obj_set_style_border_color(t->tile, COL_BORDER, 0);
-            lv_obj_set_style_text_color(t->lbl_value, vcol, 0);
-            lv_label_set_text(t->lbl_sensor, stxt);
-            lv_obj_set_style_text_color(t->lbl_sensor, scol, 0);
+            ui_lbl(t->lbl_value, vtxt);
+            ui_bg_color(t->tile, COL_PANEL);
+            ui_border_color(t->tile, COL_BORDER);
+            ui_text_color(t->lbl_value, vcol);
+            ui_lbl(t->lbl_sensor, stxt);
+            ui_text_color(t->lbl_sensor, scol);
             /* no unit while the value shows a status word */
-            lv_label_set_text(t->lbl_unit, "");
+            ui_lbl(t->lbl_unit, "");
             continue;
         }
-        lv_label_set_text(t->lbl_unit, c->unit);
+        ui_lbl(t->lbl_unit, c->unit);
         {   char vb[16];
-            lv_label_set_text(t->lbl_value,
+            ui_lbl(t->lbl_value,
                 disp_str(vb, sizeof vb, (double)c->value, ch_dec(c)));
         }
 
         if (c->status == CH_ALM_HI || c->status == CH_ALM_LO) {
-            lv_obj_set_style_bg_color(t->tile, COL_ALARM_BG, 0);
-            lv_obj_set_style_border_color(t->tile, COL_ALARM, 0);
-            lv_obj_set_style_text_color(t->lbl_value, COL_ALARM_TXT, 0);
-            lv_label_set_text(t->lbl_sensor,
+            ui_bg_color(t->tile, COL_ALARM_BG);
+            ui_border_color(t->tile, COL_ALARM);
+            ui_text_color(t->lbl_value, COL_ALARM_TXT);
+            ui_lbl(t->lbl_sensor,
                               c->status == CH_ALM_HI
                               ? LV_SYMBOL_BELL "  HI"
                               : LV_SYMBOL_BELL "  LO");
-            lv_obj_set_style_text_color(t->lbl_sensor, COL_ALARM_TXT, 0);
+            ui_text_color(t->lbl_sensor, COL_ALARM_TXT);
         } else {
             /* channel colour: tinted tile background, coloured value */
             lv_color_t cc = ui_ch_color(base + i);
-            lv_obj_set_style_bg_color(t->tile,
-                lv_color_mix(cc, COL_PANEL, 40), 0);
-            lv_obj_set_style_border_color(t->tile,
-                lv_color_mix(cc, COL_BORDER, 90), 0);
-            lv_obj_set_style_text_color(t->lbl_value, cc, 0);
-            lv_label_set_text(t->lbl_sensor, c->sensor);
-            lv_obj_set_style_text_color(t->lbl_sensor, COL_MUTED, 0);
+            ui_bg_color(t->tile,
+                lv_color_mix(cc, COL_PANEL, 40));
+            ui_border_color(t->tile,
+                lv_color_mix(cc, COL_BORDER, 90));
+            ui_text_color(t->lbl_value, cc);
+            ui_lbl(t->lbl_sensor, c->sensor);
+            ui_text_color(t->lbl_sensor, COL_MUTED);
         }
         /* unit below the value, right-aligned to it */
         lv_obj_align_to(t->lbl_unit, t->lbl_value,

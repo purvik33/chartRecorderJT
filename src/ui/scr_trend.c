@@ -87,14 +87,14 @@ static void values_update(void)
         data_unlock();
         if (n > 0) {
             char bav[16], bmn[16], bmx[16];
-            lv_label_set_text_fmt(vavg[c], "%s %s",
+            ui_lblf(vavg[c], "%s %s",
                 disp_str(bav, sizeof bav, (double)(sum / (float)n), dc), unit);
-            lv_label_set_text_fmt(vmm[c], "Min %s  Max %s",
+            ui_lblf(vmm[c], "Min %s  Max %s",
                 disp_str(bmn, sizeof bmn, (double)mn, dc),
                 disp_str(bmx, sizeof bmx, (double)mx, dc));
         } else {
-            lv_label_set_text(vavg[c], "no data");
-            lv_label_set_text(vmm[c], "");
+            ui_lbl(vavg[c], "no data");
+            ui_lbl(vmm[c], "");
         }
     }
 }
@@ -126,10 +126,10 @@ static void leg_style_update(void)
         if (!btn_leg[i]) continue;
         int on = ui_ch_visible(i);
         lv_color_t cc = lv_color_hex(series_colors[i]);
-        lv_obj_set_style_bg_color(btn_leg[i], on ? cc : COL_PANEL, 0);
-        lv_obj_set_style_border_color(btn_leg[i], on ? cc : COL_BORDER, 0);
-        lv_obj_set_style_text_color(lv_obj_get_child(btn_leg[i], 0),
-                                    on ? COL_BG : COL_MUTED, 0);
+        ui_bg_color(btn_leg[i], on ? cc : COL_PANEL);
+        ui_border_color(btn_leg[i], on ? cc : COL_BORDER);
+        ui_text_color(lv_obj_get_child(btn_leg[i], 0),
+                                    on ? COL_BG : COL_MUTED);
         lv_chart_hide_series(chart, series[i], !on);
     }
 }
@@ -154,8 +154,8 @@ static void pen_update(void)
                 show = 1;
             }
         }
-        if (show) lv_obj_remove_flag(pen_dot[c], LV_OBJ_FLAG_HIDDEN);
-        else      lv_obj_add_flag(pen_dot[c], LV_OBJ_FLAG_HIDDEN);
+        if (show) ui_hidden(pen_dot[c], 0);
+        else      ui_hidden(pen_dot[c], 1);
     }
 }
 
@@ -185,6 +185,14 @@ static void redraw_window(void)
     time_t now  = time(NULL);
     time_t live_lo = now - LIVE_SECS + 1;
 
+    /* the live hour of this group, copied in one lock (the per-second
+     * lookups took the data mutex up to 28,800 times per redraw) */
+    static float   lval[CH_PER_GROUP * LIVE_SECS];
+    static uint8_t lok[CH_PER_GROUP * LIVE_SECS];
+    if (day_off == 0)
+        data_live_copy(ui_group() * CH_PER_GROUP, CH_PER_GROUP, live_lo,
+                       LIVE_SECS, lval, lok);
+
     /* pass 1: engineering values + visible min/max for auto range */
     float vmin = 0, vmax = 0;
     int   vany = 0;
@@ -204,9 +212,10 @@ static void redraw_window(void)
                 if (t_lo < live_lo) t_lo = live_lo;
                 if (t_hi > now + 1) t_hi = now + 1;
                 for (time_t t = t_lo; t < t_hi; t++) {
-                    float v;
-                    if (data_live_get(ui_group() * CH_PER_GROUP + c, t, &v)) {
-                        sum += v;
+                    int k = (int)(t - live_lo);
+                    if (k < 0 || k >= LIVE_SECS) continue;
+                    if (lok[c * LIVE_SECS + k]) {
+                        sum += lval[c * LIVE_SECS + k];
                         n++;
                     }
                 }
@@ -280,7 +289,7 @@ static void redraw_window(void)
     for (int i = 0; i < 7; i++) {
         int sec = wstart_sec + (wsec * i) / 6;
         if (sec > 86400) sec = 86400;
-        lv_label_set_text_fmt(lbl_x[i], "%02d:%02d",
+        ui_lblf(lbl_x[i], "%02d:%02d",
                               sec / 3600, (sec % 3600) / 60);
     }
 
@@ -310,10 +319,10 @@ static void load_day(void)
     if (ghi <= glo) ghi = glo + 1.0f;
 
     if (day_off == 0) {
-        lv_label_set_text(lbl_date, "Today");
+        ui_lbl(lbl_date, "Today");
     } else {
         struct tm dt = loc_tm(ds);
-        lv_label_set_text_fmt(lbl_date, "%04d-%02d-%02d",
+        ui_lblf(lbl_date, "%04d-%02d-%02d",
                               dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
     }
     redraw_window();
@@ -356,7 +365,7 @@ static void chart_event_cb(lv_event_t *e)
         data_lock();
         channel_t *bc = &g_ch[ui_group() * CH_PER_GROUP + best];
         char vb[16];
-        lv_label_set_text_fmt(lbl_read, "%s  %02d:%02d:%02d   %s %s",
+        ui_lblf(lbl_read, "%s  %02d:%02d:%02d   %s %s",
                               bc->tag,
                               sec / 3600, (sec % 3600) / 60, sec % 60,
                               disp_str(vb, sizeof vb, (double)disp_eng[best][id],
@@ -364,7 +373,7 @@ static void chart_event_cb(lv_event_t *e)
                               bc->unit);
         data_unlock();
     } else {
-        lv_label_set_text_fmt(lbl_read, "%02d:%02d:%02d",
+        ui_lblf(lbl_read, "%02d:%02d:%02d",
                               sec / 3600, (sec % 3600) / 60, sec % 60);
     }
     lv_obj_set_style_text_color(lbl_read, COL_TEXT, 0);
@@ -375,7 +384,7 @@ static void yscale_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     y_mode = (y_mode + 1) % 3;
-    lv_label_set_text(lv_obj_get_child(btn_yscale, 0), ymode_txt[y_mode]);
+    ui_lbl(lv_obj_get_child(btn_yscale, 0), ymode_txt[y_mode]);
     load_day();
 }
 
@@ -385,7 +394,7 @@ static void zoom_cb(lv_event_t *e)
     int nz = zoom + dir;
     if (nz < 0 || nz >= ZOOM_COUNT) return;
     zoom = nz;
-    lv_label_set_text(lbl_zoom, zoom_txt[zoom]);
+    ui_lbl(lbl_zoom, zoom_txt[zoom]);
     redraw_window();
 }
 
@@ -415,7 +424,7 @@ static lv_obj_t *nav_btn(lv_obj_t *parent, const char *sym,
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, sym);
+    ui_lbl(l, sym);
     lv_obj_set_style_text_color(l, COL_TEXT, 0);
     lv_obj_center(l);
     return b;
@@ -451,7 +460,7 @@ void scr_trend_build(lv_obj_t *parent)
     lv_obj_t *bzo = nav_btn(top, LV_SYMBOL_MINUS, zoom_cb, (void *)(intptr_t)1);
     lv_obj_align(bzo, LV_ALIGN_LEFT_MID, 262, 0);
     lbl_zoom = lv_label_create(top);
-    lv_label_set_text(lbl_zoom, zoom_txt[zoom]);
+    ui_lbl(lbl_zoom, zoom_txt[zoom]);
     lv_obj_set_style_text_font(lbl_zoom, &font_units_14, 0);
     lv_obj_set_style_text_color(lbl_zoom, COL_TEXT, 0);
     lv_obj_align(lbl_zoom, LV_ALIGN_LEFT_MID, 310, 0);
@@ -474,7 +483,7 @@ void scr_trend_build(lv_obj_t *parent)
         lv_obj_add_event_cb(b, leg_cb, LV_EVENT_CLICKED,
                             (void *)(intptr_t)i);
         lv_obj_t *l = lv_label_create(b);
-        lv_label_set_text_fmt(l, "%d", base + i + 1);
+        ui_lblf(l, "%d", base + i + 1);
         lv_obj_set_style_text_font(l, &font_units_16, 0);
         lv_obj_center(l);
         btn_leg[i] = b;
@@ -561,7 +570,7 @@ void scr_trend_build(lv_obj_t *parent)
 
             vtag[i] = lv_label_create(tile);
             data_lock();
-            lv_label_set_text_fmt(vtag[i], "CH%d %s", base + i + 1,
+            ui_lblf(vtag[i], "CH%d %s", base + i + 1,
                                   g_ch[base + i].tag);
             data_unlock();
             lv_obj_set_style_text_font(vtag[i], &font_units_12, 0);
@@ -569,13 +578,13 @@ void scr_trend_build(lv_obj_t *parent)
             lv_obj_align(vtag[i], LV_ALIGN_TOP_LEFT, 0, 0);
 
             vavg[i] = lv_label_create(tile);
-            lv_label_set_text(vavg[i], "-");
+            ui_lbl(vavg[i], "-");
             lv_obj_set_style_text_font(vavg[i], &font_units_16, 0);
             lv_obj_set_style_text_color(vavg[i], COL_TEXT, 0);
             lv_obj_align(vavg[i], LV_ALIGN_LEFT_MID, 0, 4);
 
             vmm[i] = lv_label_create(tile);
-            lv_label_set_text(vmm[i], "");
+            ui_lbl(vmm[i], "");
             lv_obj_set_style_text_font(vmm[i], &font_units_12, 0);
             lv_obj_set_style_text_color(vmm[i], COL_MUTED, 0);
             lv_obj_align(vmm[i], LV_ALIGN_BOTTOM_LEFT, 0, 0);
@@ -596,7 +605,7 @@ void scr_trend_build(lv_obj_t *parent)
 
     for (int i = 0; i < 7; i++) {
         lbl_x[i] = lv_label_create(xrow);
-        lv_label_set_text(lbl_x[i], "--:--");
+        ui_lbl(lbl_x[i], "--:--");
         lv_obj_set_style_text_font(lbl_x[i], &font_units_12, 0);
         lv_obj_set_style_text_color(lbl_x[i], COL_MUTED, 0);
     }
@@ -605,7 +614,7 @@ void scr_trend_build(lv_obj_t *parent)
      * translucent chip, so a long "tag  time  value unit" never overlaps the
      * top-bar buttons (AUTO, zoom, channel ticks). Created last = on top. */
     lbl_read = lv_label_create(parent);
-    lv_label_set_text(lbl_read, "");
+    ui_lbl(lbl_read, "");
     lv_obj_add_flag(lbl_read, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_style_text_font(lbl_read, &font_units_14, 0);
     lv_obj_set_style_text_color(lbl_read, COL_TEXT, 0);
@@ -632,8 +641,8 @@ void scr_trend_refresh(void)
 
     for (int i = 0; i < CH_PER_GROUP; i++)
         if (pen_dot[i])
-            lv_obj_set_style_opa(pen_dot[i],
-                (reload_cnt & 1) ? LV_OPA_COVER : LV_OPA_50, 0);
+            ui_opa(pen_dot[i],
+                (reload_cnt & 1) ? LV_OPA_COVER : LV_OPA_50);
 
     if (reload_cnt >= 20) {
         reload_cnt = 0;

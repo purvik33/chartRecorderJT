@@ -3,6 +3,13 @@ project(recorder_ui C)
 
 set(CMAKE_C_STANDARD 11)
 
+# Optimised build by default. Without a build type CMake compiles with NO
+# optimisation, and LVGL's software renderer then runs several times slower
+# (sluggish touch, stuttering charts on the Pi).
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # PI_BUILD=OFF -> PC simulator (SDL2 window, 800x480)
 # PI_BUILD=ON  -> Raspberry Pi (DRM display + evdev touch, no desktop needed)
 option(PI_BUILD "Build for Raspberry Pi (DRM/evdev)" OFF)

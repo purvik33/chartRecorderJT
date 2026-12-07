@@ -641,20 +641,44 @@ static void http_403(wsock_t s, const char *json)
     http_send(s, "403 Forbidden", "application/json", json, strlen(json));
 }
 
-/* stream a log file with a download-friendly header */
-static void send_file(wsock_t s, const char *path)
+/* stream a log file with a download-friendly header.
+ * "Range: bytes=N-" sends only the bytes from N on (206): the dashboard keeps
+ * today's file and asks only for the rows appended since its last fetch,
+ * instead of downloading the whole day again every few seconds. */
+static void send_file(wsock_t s, const char *path, const char *req)
 {
     FILE *f = fopen(path, "rb");
     if (!f) { http_404(s); return; }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
 
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof(hdr),
+    long from = 0;
+    const char *rg = req ? http_header(req, "range:") : NULL;
+    if (rg) {
+        while (*rg == ' ') rg++;
+        if (!strncmp(rg, "bytes=", 6)) {
+            char *end;
+            long v = strtol(rg + 6, &end, 10);
+            if (end != rg + 6 && *end == '-' && v >= 0) from = v > sz ? sz : v;
+        }
+    }
+    fseek(f, from, SEEK_SET);
+
+    char hdr[320];
+    int hl;
+    if (rg)
+        hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 206 Partial Content\r\nContent-Type: text/csv\r\n"
+                      "Content-Length: %ld\r\nContent-Range: bytes %ld-%ld/%ld\r\n"
+                      "X-File-Size: %ld\r\nCache-Control: no-store\r\n"
+                      "Connection: close\r\n\r\n",
+                      sz - from, from, sz > from ? sz - 1 : from, sz, sz);
+    else
+        hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\n"
-                      "Content-Length: %ld\r\nCache-Control: no-store\r\n"
-                      "Connection: close\r\n\r\n", sz);
+                      "Content-Length: %ld\r\nX-File-Size: %ld\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Connection: close\r\n\r\n", sz, sz);
     if (send_all(s, hdr, (size_t)hl) == 0) {
         char buf[4096];
         size_t n;
@@ -807,7 +831,7 @@ static void api_days(wsock_t s)
 
 /* /logs/<name>.csv - name restricted to letters, digits and '-' so
  * path traversal is impossible */
-static void api_log(wsock_t s, const char *name)
+static void api_log(wsock_t s, const char *name, const char *req)
 {
     size_t ln = strlen(name);
     if (ln < 5 || ln > 40 || strcmp(name + ln - 4, ".csv") != 0) {
@@ -824,7 +848,7 @@ static void api_log(wsock_t s, const char *name)
     }
     char path[64];
     snprintf(path, sizeof(path), "logs/%s", name);
-    send_file(s, path);
+    send_file(s, path, req);
 }
 
 /* ---- settings API (read/write config from the dashboard) --------------- */
@@ -1495,7 +1519,7 @@ static void handle_client(wsock_t c)
     else if (!strcmp(path, "/api/days"))
         api_days(c);
     else if (!strncmp(path, "/logs/", 6))
-        api_log(c, path + 6);
+        api_log(c, path + 6, req);
     else
         http_404(c);
 
