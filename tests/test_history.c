@@ -1,7 +1,7 @@
 /* test_history.c - the incremental day-file cache in history.c must give
  * exactly the same buckets as a fresh full parse, while rows are appended,
  * including a row that is only half written when it is read.
- * Build: gcc -std=c11 -Wall -Wextra -Isrc tests/test_history.c src/history.c -o build/tests/test_history.exe
+ * Build: gcc -std=c11 -Wall -Wextra -Isrc tests/test_history.c src/history.c src/daydata.c -o build/tests/test_history.exe
  * Run from a scratch directory: it creates logs/<date>.csv there. */
 #include "history.h"
 #include <stdio.h>

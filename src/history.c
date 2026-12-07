@@ -1,5 +1,6 @@
 #include "history.h"
 #include "data_model.h"
+#include "daydata.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@ static struct {
     int     valid;
     time_t  day;
     int     group;
+    int     use_sum;        /* 1 = reading the minute summary */
     long    off;            /* bytes of complete rows already parsed */
     int     rows;
     float   sum[CH_PER_GROUP][TREND_BUCKETS];
@@ -77,10 +79,14 @@ int history_load(time_t day_start, int group, trend_day_t *out)
 {
     memset(out, 0, sizeof(*out));
 
-    struct tm dt = loc_tm(day_start);
-    char path[64];
-    snprintf(path, sizeof(path), "logs/%04d-%02d-%02d.csv",
-             dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
+    /* a big day (fast store interval) is read from its one-minute summary:
+     * 1,440 rows instead of up to 86,400. The summary starts with the same
+     * value,status columns, so the same parser reads both. */
+    char day[11], path[64];
+    dd_day_str(day_start, day);
+    int sum = dd_use_sum(day);
+    if (sum) dd_sum_path(path, sizeof(path), day);
+    else     dd_raw_path(path, sizeof(path), day);
 
     FILE *f = fopen(path, "r");
     if (!f) { hc.valid = 0; return 0; }
@@ -90,11 +96,13 @@ int history_load(time_t day_start, int group, trend_day_t *out)
 
     /* start over for another day/group, or if the file got shorter
      * (replaced or rewritten) */
-    if (!hc.valid || hc.day != day_start || hc.group != group || size < hc.off) {
+    if (!hc.valid || hc.day != day_start || hc.group != group ||
+        hc.use_sum != sum || size < hc.off) {
         memset(&hc, 0, sizeof(hc));
         hc.valid = 1;
         hc.day   = day_start;
         hc.group = group;
+        hc.use_sum = sum;
     }
     if (size > hc.off) {
         fseek(f, hc.off, SEEK_SET);

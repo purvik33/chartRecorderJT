@@ -198,7 +198,7 @@ static int local_write_reg(int addr, uint16_t val, int *dirty)
     }
     if (addr == 100) {
         int iv = (int)val;
-        if (iv < 60 || iv > 3600) return -1;   /* 1 min .. 1 h */
+        if (iv < 1 || iv > 3600) return -1;    /* 1 s .. 1 h */
         if (g_cfg.store_interval == iv) return 0;
         g_cfg.store_interval = iv;
         event_log("COMM", "TCP write: store interval = %d s", iv);

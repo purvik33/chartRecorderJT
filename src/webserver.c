@@ -14,6 +14,9 @@
 #include "version.h"
 #include "modbus_tcp.h"   /* net_apply() / wifi_apply() */
 #include "logger.h"
+#include "daydata.h"
+#include "report.h"
+#include <stdarg.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -851,6 +854,362 @@ static void api_log(wsock_t s, const char *name, const char *req)
     send_file(s, path, req);
 }
 
+
+/* ---- long data requests --------------------------------------------------
+ * Day files, range CSV and report data can take seconds to minutes (a day of
+ * 1 s records is ~45 MB). They run on their own threads (at most HV_MAX at a
+ * time) so the live dashboard, settings and logins never wait behind them. */
+
+/* query parameter of a request path ("/x?a=1&b=2") */
+static int qparam(const char *path, const char *key, char *out, int n)
+{
+    const char *q = strchr(path, '?');
+    out[0] = 0;
+    return q ? form_field(q + 1, key, out, n) : 0;
+}
+
+/* "YYYY-MM-DD" (start or end of that day) or "YYYY-MM-DDTHH:MM[:SS]" */
+static time_t parse_when(const char *v, int end_of_day)
+{
+    int Y, M, D, h = 0, m = 0, sec = 0;
+    int k = sscanf(v, "%4d-%2d-%2d%*c%2d:%2d:%2d", &Y, &M, &D, &h, &m, &sec);
+    if (k < 3 || M < 1 || M > 12 || D < 1 || D > 31) return (time_t)-1;
+    if (k == 3) {
+        if (end_of_day) { h = 23; m = 59; sec = 59; }
+    } else if (k == 5) {
+        if (end_of_day) sec = 59;
+    } else if (k != 6) return (time_t)-1;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D;
+    tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec; tm.tm_isdst = -1;
+    return mktime(&tm);
+}
+
+/* GET /api/dayinfo?d=YYYY-MM-DD - sizes, and which file a chart should read */
+static void api_dayinfo(wsock_t s, const char *path)
+{
+    char d[16], p[64], body[128];
+    qparam(path, "d", d, sizeof(d));
+    if (dd_day_start(d) == (time_t)-1 || strlen(d) != 10) {
+        http_send(s, "400 Bad Request", "text/plain", "bad day", 7);
+        return;
+    }
+    dd_raw_path(p, sizeof(p), d);
+    long raw = dd_file_size(p);
+    dd_sum_path(p, sizeof(p), d);
+    long sum = dd_file_size(p);
+    int n = snprintf(body, sizeof(body), "{\"raw\":%ld,\"sum\":%ld,\"use_sum\":%d}",
+                     raw, sum, dd_use_sum(d));
+    http_send(s, "200 OK", "application/json", body, (size_t)n);
+}
+
+/* buffered sender for streamed replies */
+typedef struct { wsock_t s; char buf[65536]; size_t n; int bad; } wout_t;
+static int wout_put(wout_t *w, const char *p, size_t n)
+{
+    if (w->bad) return -1;
+    if (w->n + n > sizeof(w->buf)) {
+        if (send_all(w->s, w->buf, w->n) != 0) { w->bad = 1; return -1; }
+        w->n = 0;
+    }
+    if (n > sizeof(w->buf)) {
+        if (send_all(w->s, p, n) != 0) { w->bad = 1; return -1; }
+        return 0;
+    }
+    memcpy(w->buf + w->n, p, n);
+    w->n += n;
+    return 0;
+}
+static void wout_end(wout_t *w)
+{
+    if (!w->bad && w->n) send_all(w->s, w->buf, w->n);
+    w->n = 0;
+}
+
+/* range of days in a request: from/to as YYYY-MM-DD, at most DD_MAX_DAYS */
+static int req_days(const char *path, char days[][11], int max, char *err, size_t errn)
+{
+    char f[16], t[16];
+    qparam(path, "from", f, sizeof(f));
+    qparam(path, "to", t, sizeof(t));
+    time_t a = dd_day_start(f), b = dd_day_start(t);
+    if (strlen(f) != 10 || strlen(t) != 10 || a == (time_t)-1 || b == (time_t)-1 || b < a) {
+        snprintf(err, errn, "bad date range");
+        return -1;
+    }
+    int nd = 0;
+    struct tm tm = loc_tm(a);
+    tm.tm_hour = 12; tm.tm_isdst = -1;
+    for (;; tm.tm_mday++) {
+        struct tm c = tm;
+        time_t mid = mktime(&c);
+        if (mid == (time_t)-1) break;
+        char ds[11];
+        dd_day_str(mid, ds);
+        if (strcmp(ds, t) > 0) break;
+        if (nd >= max) {
+            snprintf(err, errn, "Range too long: %d days maximum", DD_MAX_DAYS);
+            return -1;
+        }
+        memcpy(days[nd++], ds, 11);
+    }
+    return nd;
+}
+
+static int min_row_cb(const dd_rec_t *r, void *ctx)
+{
+    char b[DD_ROW_MAX];
+    size_t n = dd_sum_row_str(b, sizeof(b), r, CH_TOTAL);
+    return wout_put((wout_t *)ctx, b, n);
+}
+
+/* GET /api/export.csv?from=YYYY-MM-DD&to=YYYY-MM-DD&res=all|min
+ * streams the range as ONE csv straight from the day files (one header):
+ * the browser saves it to disk as it arrives, nothing is held in memory.
+ * res=min: one-minute averages with min / max / count per channel. */
+static void api_export_csv(wsock_t s, const char *path)
+{
+    char days[DD_MAX_DAYS][11], err[96], res[8];
+    int nd = req_days(path, days, DD_MAX_DAYS, err, sizeof(err));
+    if (nd < 0) { http_send(s, "400 Bad Request", "text/plain", err, strlen(err)); return; }
+    qparam(path, "res", res, sizeof(res));
+    int minute = !strcmp(res, "min");
+
+    wout_t *w = (wout_t *)malloc(sizeof(wout_t));
+    char *line = (char *)malloc(8192);
+    if (!w || !line) {
+        free(w); free(line);
+        http_send(s, "500 Internal Server Error", "text/plain", "mem", 3);
+        return;
+    }
+    w->s = s; w->n = 0; w->bad = 0;
+    char hdr[400];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\n"
+        "Content-Disposition: attachment; filename=\"process_%s%s_to_%s.csv\"\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        minute ? "1min_" : "", days[0], days[nd - 1]);
+    wout_put(w, hdr, (size_t)hl);
+
+    if (minute) {
+        char tags[CH_TOTAL][12];
+        data_lock();
+        for (int i = 0; i < CH_TOTAL; i++) {
+            snprintf(tags[i], sizeof(tags[i]), "%s", g_ch[i].tag);
+            for (char *p = tags[i]; *p; p++)
+                if (*p == ',' || (unsigned char)*p < 0x20) *p = ' ';
+        }
+        data_unlock();
+        char hb[DD_ROW_MAX];
+        size_t n = dd_sum_header_str(hb, sizeof(hb), (const char (*)[12])tags, CH_TOTAL);
+        wout_put(w, hb, n);
+        for (int i = 0; i < nd && !w->bad; i++)
+            dd_each_minute(days[i], min_row_cb, w);
+    } else {
+        int header = 0;
+        for (int i = 0; i < nd && !w->bad; i++) {
+            char p[64];
+            dd_raw_path(p, sizeof(p), days[i]);
+            FILE *f = fopen(p, "rb");
+            if (!f) continue;
+            setvbuf(f, NULL, _IOFBF, 65536);
+            while (fgets(line, 8192, f)) {
+                size_t ln = strlen(line);
+                if (!ln || line[ln - 1] != '\n') break;     /* row being written */
+                if (!strncmp(line, "timestamp", 9)) {
+                    if (header) continue;
+                    header = 1;
+                }
+                if (wout_put(w, line, ln) != 0) break;
+            }
+            fclose(f);
+        }
+    }
+    wout_end(w);
+    free(w);
+    free(line);
+}
+
+/* growing text buffer for JSON replies */
+typedef struct { char *b; size_t n, cap; int bad; } jbuf_t;
+static void jb(jbuf_t *j, const char *fmt, ...)
+{
+    if (j->bad) return;
+    for (;;) {
+        va_list v;
+        va_start(v, fmt);
+        int k = vsnprintf(j->b + j->n, j->cap - j->n, fmt, v);
+        va_end(v);
+        if (k < 0) { j->bad = 1; return; }
+        if (j->n + (size_t)k < j->cap) { j->n += (size_t)k; return; }
+        size_t nc = j->cap * 2 + (size_t)k;
+        char *nb = (char *)realloc(j->b, nc);
+        if (!nb) { j->bad = 1; return; }
+        j->b = nb; j->cap = nc;
+    }
+}
+static void jb_str(jbuf_t *j, const char *s)
+{
+    jb(j, "\"");
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') jb(j, "\\%c", c);
+        else if (c < 0x20) jb(j, " ");
+        else jb(j, "%c", c);
+    }
+    jb(j, "\"");
+}
+static void jb_num(jbuf_t *j, float v)
+{
+    if (isfinite(v)) jb(j, "%.4g", (double)v);
+    else jb(j, "null");
+}
+
+/* GET /api/report?from=..&to=.. (YYYY-MM-DD or YYYY-MM-DDTHH:MM) - the
+ * reduced data behind the PDF report (report.h): statistics over every
+ * record, a min/max trend and at most RPT_MAX_ROWS reading rows. The
+ * dashboard builds its printable report from this, so a month of 1 s
+ * data never reaches the browser. */
+static void api_report(wsock_t s, const char *path)
+{
+    char f[24], t[24], msg[120];
+    qparam(path, "from", f, sizeof(f));
+    qparam(path, "to", t, sizeof(t));
+    time_t t0 = parse_when(f, 0), t1 = parse_when(t, 1);
+    if (t0 == (time_t)-1 || t1 == (time_t)-1) {
+        http_send(s, "400 Bad Request", "text/plain", "bad date range", 14);
+        return;
+    }
+    report_t *R = report_build(t0, t1, NULL, NULL, msg, sizeof(msg));
+    if (!R) { http_send(s, "400 Bad Request", "text/plain", msg, strlen(msg)); return; }
+
+    jbuf_t j = { (char *)malloc(1 << 20), 0, 1 << 20, 0 };
+    if (!j.b) { report_free(R); http_send(s, "500 Internal Server Error", "text/plain", "mem", 3); return; }
+    jb(&j, "{\"interval\":%d,\"aggregated\":%d,\"records\":%ld,\"days\":%d,\"nch\":%d,"
+       "\"cols\":%d,\"ch\":[", R->interval, R->aggregated, R->records, R->days,
+       R->nch, RPT_COLS);
+    for (int i = 0; i < R->nch; i++) {
+        jb(&j, "%s{\"tag\":", i ? "," : "");
+        jb_str(&j, R->tag[i]);
+        jb(&j, ",\"unit\":");
+        jb_str(&j, R->unit[i]);
+        jb(&j, ",\"dec\":%d,\"lo\":", R->dec[i]);
+        jb_num(&j, R->lo[i]); jb(&j, ",\"hi\":"); jb_num(&j, R->hi[i]);
+        if (R->cnt[i] > 0) {
+            jb(&j, ",\"mn\":"); jb_num(&j, R->mn[i]);
+            jb(&j, ",\"mx\":"); jb_num(&j, R->mx[i]);
+            jb(&j, ",\"avg\":"); jb_num(&j, (float)(R->sum[i] / (double)R->cnt[i]));
+        }
+        jb(&j, ",\"n\":%ld,\"cmn\":[", R->cnt[i]);
+        for (int k = 0; k < RPT_COLS; k++) {
+            if (k) jb(&j, ",");
+            if (R->cok[k][i]) jb_num(&j, R->cmn[k][i]); else jb(&j, "null");
+        }
+        jb(&j, "],\"cmx\":[");
+        for (int k = 0; k < RPT_COLS; k++) {
+            if (k) jb(&j, ",");
+            if (R->cok[k][i]) jb_num(&j, R->cmx[k][i]); else jb(&j, "null");
+        }
+        jb(&j, "]}");
+    }
+    jb(&j, "],\"rows\":[");
+    for (int r = 0; r < R->nrows; r++) {
+        const rpt_row_t *w = &R->rows[r];
+        struct tm tm = loc_tm(w->t);
+        jb(&j, "%s[\"%04d-%02d-%02d %02d:%02d:%02d\",%d", r ? "," : "",
+           tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+           tm.tm_hour, tm.tm_min, tm.tm_sec, w->records);
+        for (int i = 0; i < R->nch; i++) {
+            if (dd_st_valid(w->st[i])) { jb(&j, ","); jb_num(&j, w->v[i]); }
+            else jb(&j, ",\"%s\"", w->st[i]);
+        }
+        jb(&j, "]");
+    }
+    jb(&j, "]}");
+    report_free(R);
+    if (j.bad) http_send(s, "500 Internal Server Error", "text/plain", "mem", 3);
+    else       http_send(s, "200 OK", "application/json", j.b, j.n);
+    free(j.b);
+}
+
+/* a /logs/ reply small enough to send from the main web thread: the
+ * dashboard's 10 s chart refresh asks only for the bytes added since */
+static int log_small(const char *name, const char *req)
+{
+    char p[64];
+    if (strlen(name) > 40) return 0;
+    for (const char *q = name; *q; q++)       /* same names api_log accepts */
+        if (!((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+              (*q >= '0' && *q <= '9') || *q == '-' || *q == '.'))
+            return 0;
+    snprintf(p, sizeof(p), "logs/%s", name);
+    long sz = dd_file_size(p);
+    if (sz < 0) return 1;                     /* 404 is quick too */
+    long from = 0;
+    const char *rg = http_header(req, "range:");
+    if (rg) {
+        while (*rg == ' ') rg++;
+        if (!strncmp(rg, "bytes=", 6)) from = strtol(rg + 6, NULL, 10);
+    }
+    return sz - from <= 256L * 1024;
+}
+
+typedef struct { wsock_t s; char path[128]; char *req; } heavy_t;
+static pthread_mutex_t hv_mx = PTHREAD_MUTEX_INITIALIZER;
+static int hv_busy;
+#define HV_MAX 3
+
+static void *heavy_thread(void *arg)
+{
+    heavy_t *h = (heavy_t *)arg;
+    if (!strncmp(h->path, "/logs/", 6))
+        api_log(h->s, h->path + 6, h->req);
+    else if (!strncmp(h->path, "/api/export.csv", 15))
+        api_export_csv(h->s, h->path);
+    else
+        api_report(h->s, h->path);
+    wsock_close(h->s);
+    free(h->req);
+    free(h);
+    pthread_mutex_lock(&hv_mx);
+    hv_busy--;
+    pthread_mutex_unlock(&hv_mx);
+    return NULL;
+}
+
+/* 0 = the worker owns the socket now */
+static int heavy_start(wsock_t c, const char *path, const char *req)
+{
+    pthread_mutex_lock(&hv_mx);
+    if (hv_busy >= HV_MAX) { pthread_mutex_unlock(&hv_mx); return -1; }
+    hv_busy++;
+    pthread_mutex_unlock(&hv_mx);
+
+    heavy_t *h = (heavy_t *)malloc(sizeof(*h));
+    size_t rl = strlen(req);
+    char *rq = (char *)malloc(rl + 1);
+    if (h && rq) {
+        memcpy(rq, req, rl + 1);
+        h->s = c;
+        h->req = rq;
+        snprintf(h->path, sizeof(h->path), "%s", path);
+        pthread_t t;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        int e = pthread_create(&t, &at, heavy_thread, h);
+        pthread_attr_destroy(&at);
+        if (e == 0) return 0;
+    }
+    free(h);
+    free(rq);
+    pthread_mutex_lock(&hv_mx);
+    hv_busy--;
+    pthread_mutex_unlock(&hv_mx);
+    return -1;
+}
+
 /* ---- settings API (read/write config from the dashboard) --------------- */
 #define SETSTR(dst,src) do{ strncpy((dst),(src),sizeof(dst)-1); (dst)[sizeof(dst)-1]=0; }while(0)
 static int clampi(int x,int lo,int hi){ return x<lo?lo:(x>hi?hi:x); }
@@ -989,7 +1348,7 @@ static void cfg_set(const char *k, const char *v)
     if (!strncmp(k, "wifi_", 5)) g_wifi_dirty = 1;
     if (0) {}
     /* logging */
-    else if (!strcmp(k, "store_interval")) g_cfg.store_interval = clampi(atoi(v), 60, 3600);
+    else if (!strcmp(k, "store_interval")) g_cfg.store_interval = clampi(atoi(v), 1, 3600);
     else if (!strcmp(k, "retention_days")) g_cfg.retention_days = clampi(atoi(v), 0, 36500);
     /* data source / comm */
     else if (!strcmp(k, "source"))     g_cfg.source     = atoi(v) ? SRC_MODBUS : SRC_SIM;
@@ -1518,8 +1877,17 @@ static void handle_client(wsock_t c)
         api_live(c);
     else if (!strcmp(path, "/api/days"))
         api_days(c);
-    else if (!strncmp(path, "/logs/", 6))
-        api_log(c, path + 6, req);
+    else if (!strncmp(path, "/api/dayinfo?", 13))
+        api_dayinfo(c, path);
+    else if (!strncmp(path, "/logs/", 6) && log_small(path + 6, req))
+        api_log(c, path + 6, req);           /* a few KB: answer at once */
+    else if (!strncmp(path, "/logs/", 6) ||
+             !strncmp(path, "/api/export.csv?", 16) ||
+             !strncmp(path, "/api/report?", 12)) {
+        if (heavy_start(c, path, req) == 0) { served++; return; }
+        http_send(c, "503 Service Unavailable", "text/plain",
+                  "busy - try again", 16);
+    }
     else
         http_404(c);
 

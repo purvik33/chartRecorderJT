@@ -172,8 +172,10 @@ static lv_obj_t *ta_waddr, *ta_wval, *sw_arm, *lbl_wres;
 
 static const int baud_vals[]     = { 9600, 19200, 38400, 57600, 115200 };
 static const int poll_vals[]     = { 100, 150, 200, 250, 500, 1000 };
-/* store intervals: 1 minute minimum, samples land on clock boundaries */
-static const int interval_vals[] = { 60, 300, 600, 900, 1800, 3600 };
+/* store intervals: 1 s .. 1 h, samples land on clock boundaries */
+static const int interval_vals[] = { 1, 2, 5, 10, 30, 60, 300, 600, 900,
+                                     1800, 3600 };
+#define INTERVAL_N ((int)(sizeof(interval_vals) / sizeof(interval_vals[0])))
 
 /* ---- keyboard ---------------------------------------------------------- */
 
@@ -1619,11 +1621,14 @@ static void log_save_cb(lv_event_t *e)
 
 static void build_logging_form(void)
 {
+    /* the nearest choice to the stored value (it may have been set over
+     * Modbus or the web to a value not in this list) */
     int sel = 0;
-    for (int i = 0; i < 6; i++)
-        if (interval_vals[i] == g_cfg.store_interval) sel = i;
+    for (int i = 0; i < INTERVAL_N; i++)
+        if (interval_vals[i] <= g_cfg.store_interval) sel = i;
 
     dd_interval = form_dd(form_row("Store interval"),
+        "1 second\n2 seconds\n5 seconds\n10 seconds\n30 seconds\n"
         "1 minute\n5 minutes\n10 minutes\n15 minutes\n"
         "30 minutes\n1 hour", sel);
 
@@ -1660,6 +1665,7 @@ static void exp_fields_update(void)
 static void usb_status_update(void)
 {
     char usb[128];
+    if (!lbl_usb) return;
     if (usb_find(usb, sizeof(usb))) {
         lv_label_set_text_fmt(lbl_usb, LV_SYMBOL_USB "  USB drive ready (%s)", usb);
         lv_obj_set_style_text_color(lbl_usb, COL_ACCENT, 0);
@@ -1847,56 +1853,98 @@ static void pk_open(int target)
 static void pick_start_cb(lv_event_t *e) { LV_UNUSED(e); pk_open(0); }
 static void pick_end_cb(lv_event_t *e)   { LV_UNUSED(e); pk_open(1); }
 
-static void export_common(int alarms)
-{
-    char msg[128];
+/* Exports run on their own thread (export.h): the screen stays live, shows
+ * the progress and can cancel. One timer follows the job whether or not the
+ * export page is still open; it ends itself when the job is reported. */
+static lv_obj_t   *btn_cancel;
+static lv_timer_t *exp_timer;
 
-    int rc = alarms == 1
-           ? export_alarms_range(exp_t0, exp_t1 + 59, msg, sizeof(msg))
-           : alarms == 2
-           ? export_events_range(exp_t0, exp_t1 + 59, msg, sizeof(msg))
-           : export_range(exp_t0, exp_t1 + 59, msg, sizeof(msg));
-    if (rc > 0)
-        event_log("EXPORT", "%s", msg);
-    lv_label_set_text(lbl_result, msg);
-    lv_obj_set_style_text_color(lbl_result,
-                                rc > 0 ? COL_ACCENT : COL_ALARM_TXT, 0);
-    ui_toast(msg, rc <= 0);
-    usb_status_update();
+/* forget a pointer when its object is deleted (page closed) */
+static void ptr_clear_cb(lv_event_t *e)
+{
+    lv_obj_t **pp = (lv_obj_t **)lv_event_get_user_data(e);
+    if (pp) *pp = NULL;
+}
+
+static void exp_result(const char *msg, lv_color_t col)
+{
+    if (lbl_result && lv_obj_is_valid(lbl_result)) {
+        lv_label_set_text(lbl_result, msg);
+        lv_obj_set_style_text_color(lbl_result, col, 0);
+    }
+}
+
+static void exp_cancel_show(int on)
+{
+    if (!btn_cancel || !lv_obj_is_valid(btn_cancel)) return;
+    if (on) lv_obj_remove_flag(btn_cancel, LV_OBJ_FLAG_HIDDEN);
+    else    lv_obj_add_flag(btn_cancel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void exp_timer_cb(lv_timer_t *t)
+{
+    char msg[160];
+    int pm = 0, rc = 0;
+    int st = export_job_poll(&pm, msg, sizeof(msg), &rc);
+    if (st == 1) {
+        exp_result(msg, COL_MUTED);
+        exp_cancel_show(1);
+        return;
+    }
+    exp_cancel_show(0);
+    if (st == 2) {
+        exp_result(msg, rc > 0 ? COL_ACCENT : COL_ALARM_TXT);
+        ui_toast(msg, rc <= 0);
+        if (lbl_usb && lv_obj_is_valid(lbl_usb)) usb_status_update();
+    }
+    lv_timer_delete(t);
+    exp_timer = NULL;
+}
+
+static void export_start(int kind)
+{
+    char msg[160];
+    if (export_job_start(kind, exp_t0, exp_t1 + 59, msg, sizeof(msg)) != 0) {
+        exp_result(msg, COL_ALARM_TXT);
+        ui_toast(msg, 1);
+        usb_status_update();
+        return;
+    }
+    exp_result(kind == EXPORT_PDF ? "Building PDF report..." : "Exporting...",
+               COL_MUTED);
+    exp_cancel_show(1);
+    if (!exp_timer) exp_timer = lv_timer_create(exp_timer_cb, 300, NULL);
 }
 
 static void export_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    export_common(0);
+    export_start(EXPORT_DATA);
 }
 
 static void export_alarms_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    export_common(1);
+    export_start(EXPORT_ALARMS);
 }
 
 static void export_events_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    export_common(2);
+    export_start(EXPORT_EVENTS);
 }
 
 static void export_report_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    char msg[160];
-    lv_label_set_text(lbl_result, "Generating PDF report...");
-    lv_obj_set_style_text_color(lbl_result, COL_MUTED, 0);
-    lv_refr_now(NULL);   /* show the progress note before the (blocking) build */
-    int rc = export_report_pdf(exp_t0, exp_t1 + 59, msg, sizeof(msg));
-    if (rc > 0) event_log("EXPORT", "PDF report - %s", msg);
-    lv_label_set_text(lbl_result, msg);
-    lv_obj_set_style_text_color(lbl_result,
-                                rc > 0 ? COL_ACCENT : COL_ALARM_TXT, 0);
-    ui_toast(msg, rc <= 0);
-    usb_status_update();
+    export_start(EXPORT_PDF);
+}
+
+static void export_cancel_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    export_job_cancel();
+    exp_result("Cancelling...", COL_MUTED);
 }
 
 static void export_verify_cb(lv_event_t *e)
@@ -1970,11 +2018,23 @@ static void build_export_form(void)
     exp_btn(212, 158, 100, "24 h", quick_day_cb, false);
 
     lbl_result = lv_label_create(panel);
-    lv_label_set_text(lbl_result, "");
+    lv_label_set_text(lbl_result, "Up to 31 days per export.");
+    lv_obj_set_style_text_color(lbl_result, COL_MUTED, 0);
     lv_obj_set_style_text_font(lbl_result, &font_units_14, 0);
     lv_obj_set_pos(lbl_result, 0, 224);
     lv_obj_set_width(lbl_result, 360);
     lv_label_set_long_mode(lbl_result, LV_LABEL_LONG_WRAP);
+
+    lv_obj_add_event_cb(lbl_result, ptr_clear_cb, LV_EVENT_DELETE, &lbl_result);
+    lv_obj_add_event_cb(lbl_usb, ptr_clear_cb, LV_EVENT_DELETE, &lbl_usb);
+    btn_cancel = exp_btn(0, 290, 150, LV_SYMBOL_CLOSE "  Cancel",
+                         export_cancel_cb, false);
+    lv_obj_add_event_cb(btn_cancel, ptr_clear_cb, LV_EVENT_DELETE, &btn_cancel);
+    exp_cancel_show(0);
+    if (export_job_busy()) {            /* page reopened while exporting */
+        exp_cancel_show(1);
+        if (!exp_timer) exp_timer = lv_timer_create(exp_timer_cb, 300, NULL);
+    }
 
     /* ---- right: what to export ---- */
     exp_lbl(410, 0, "Write to USB stick");
@@ -4647,6 +4707,28 @@ void scr_menu_debug(const char *cmd)
         build_cardcfg_form();
         return;
     }
+    /* data export page: open it, pick a quick range, start / cancel */
+    if (!strcmp(cmd, "export")) {
+        page_open(main_icons[M_EXPORT], main_names[M_EXPORT], 0);
+        build_export_form();
+        return;
+    }
+    if (!strcmp(cmd, "logging")) {
+        page_open(main_icons[M_LOGGING], main_names[M_LOGGING], 0);
+        build_logging_form();
+        return;
+    }
+    if (!strcmp(cmd, "exphour"))   { quick_hour_cb(NULL);  return; }
+    if (!strcmp(cmd, "expday"))    { quick_day_cb(NULL);   return; }
+    if (sscanf(cmd, "expdays %d", &n) == 1) {
+        exp_t1 = time(NULL); exp_t0 = exp_t1 - (time_t)n * 86400;
+        exp_fields_update();
+        return;
+    }
+    if (!strcmp(cmd, "exppdf"))    { export_start(EXPORT_PDF);    return; }
+    if (!strcmp(cmd, "expcsv"))    { export_start(EXPORT_DATA);   return; }
+    if (!strcmp(cmd, "expevents")) { export_start(EXPORT_EVENTS); return; }
+    if (!strcmp(cmd, "expcancel")) { export_cancel_cb(NULL);      return; }
     if (sscanf(cmd, "fail %d", &n) == 1) { card_sim_fail(n); return; }
     if (!strcmp(cmd, "dump")) {
         uint16_t r[8];

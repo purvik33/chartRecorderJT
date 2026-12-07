@@ -2,7 +2,9 @@
 #include "config.h"
 #include "data_model.h"
 #include "events.h"
+#include "daydata.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
@@ -108,8 +110,66 @@ static const char *status_txt(ch_status_t s)
     }
 }
 
-/* 0 = the row is on the medium */
-static int write_sample(time_t when)
+/* ---- record file + one-minute summary ------------------------------------
+ * The day's record file stays open between rows (opening, probing and
+ * closing it every second at a 1 s interval was most of the work). Each row
+ * is flushed to the OS at once; it is forced onto the card (fsync) with
+ * every row at intervals of 5 s and longer, and at least every 5 s at
+ * faster intervals - a power cut costs at most the last few seconds, and the
+ * SD card is not hammered with a sync every second.
+ *
+ * Every stored row also goes into the minute summary (daydata.h) that the
+ * charts and long reports read instead of 86,400 rows a day. */
+static pthread_mutex_t lg_mx = PTHREAD_MUTEX_INITIALIZER;
+static FILE    *raw_f;
+static char     raw_path[64];
+static time_t   raw_synced;
+static dd_acc_t sum_acc;
+static int      sum_have;
+static char     sum_tags[CH_TOTAL][12];
+
+/* open for append; a power cut mid-row leaves no newline, so start a fresh
+ * line. *is_new: the file is new (or empty) and needs its header. */
+static FILE *open_append(const char *path, int *is_new)
+{
+    FILE *f = fopen(path, "rb");
+    int torn = 0;
+    long sz = 0;
+    if (f) {
+        if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
+        if (sz > 0 && fseek(f, -1, SEEK_END) == 0) {
+            int c = fgetc(f);
+            torn = (c != EOF && c != '\n');
+        }
+        fclose(f);
+    }
+    *is_new = (sz <= 0);
+    f = fopen(path, "a");
+    if (f && torn) fputc('\n', f);
+    return f;
+}
+
+static void sum_flush(void)
+{
+    if (!sum_have) return;
+    sum_have = 0;
+    dd_rec_t row;
+    dd_acc_rec(&sum_acc, &row);
+    char day[11], path[64];
+    dd_day_str(row.t, day);
+    dd_sum_path(path, sizeof(path), day);
+    int is_new;
+    FILE *f = open_append(path, &is_new);
+    if (!f) return;            /* derived data: the record file is the record */
+    if (is_new) dd_sum_header(f, (const char (*)[12])sum_tags, CH_TOTAL);
+    dd_sum_row(f, &row, CH_TOTAL);
+    file_durable(f);
+    fclose(f);
+    if (is_new) dir_durable("logs");
+}
+
+/* 0 = the row is stored */
+static int write_sample(time_t when, int iv)
 {
     struct tm tmv;
     struct tm *tm = loc_time(&when, &tmv);
@@ -117,20 +177,6 @@ static int write_sample(time_t when)
     char path[64];
     snprintf(path, sizeof(path), "logs/%04d-%02d-%02d.csv",
              tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
-
-    FILE *f = fopen(path, "r");
-    int new_file = (f == NULL);
-    int torn = 0;
-    if (f) {   /* a power cut mid-row leaves no newline: start a fresh line */
-        if (fseek(f, -1, SEEK_END) == 0) {
-            int c = fgetc(f);
-            torn = (c != EOF && c != '\n');
-        }
-        fclose(f);
-    }
-
-    f = fopen(path, "a");
-    if (!f) return -1;
 
     float  val[CH_TOTAL];
     ch_status_t st[CH_TOTAL];
@@ -147,25 +193,76 @@ static int write_sample(time_t when)
     }
     data_unlock();
 
-    if (torn) fputc('\n', f);
-    if (new_file) {
-        fprintf(f, "timestamp");
-        for (int i = 0; i < CH_TOTAL; i++)
-            fprintf(f, ",%s,%s_st", tags[i], tags[i]);
-        fprintf(f, "\n");
+    if (raw_f && strcmp(path, raw_path) != 0) {   /* a new day */
+        file_durable(raw_f);
+        fclose(raw_f);
+        raw_f = NULL;
+    }
+    int is_new = 0;
+    if (!raw_f) {
+        raw_f = open_append(path, &is_new);
+        if (!raw_f) return -1;
+        snprintf(raw_path, sizeof(raw_path), "%s", path);
+        raw_synced = 0;
+        if (is_new) {
+            fprintf(raw_f, "timestamp");
+            for (int i = 0; i < CH_TOTAL; i++)
+                fprintf(raw_f, ",%s,%s_st", tags[i], tags[i]);
+            fprintf(raw_f, "\n");
+        }
     }
 
-    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d",
+    fprintf(raw_f, "%04d-%02d-%02d %02d:%02d:%02d",
             tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
             tm->tm_hour, tm->tm_min, tm->tm_sec);
     for (int i = 0; i < CH_TOTAL; i++)
-        fprintf(f, ",%.3f,%s", (double)val[i], status_txt(st[i]));
-    fprintf(f, "\n");
+        fprintf(raw_f, ",%.3f,%s", (double)val[i], status_txt(st[i]));
+    fprintf(raw_f, "\n");
 
-    int r = file_durable(f);         /* flush this row to the card before close */
-    if (fclose(f) != 0) r = -1;
-    if (new_file) dir_durable("logs");   /* make the new file's dirent durable */
-    return r;
+    int r;
+    if (iv >= 5 || is_new || when - raw_synced >= 5) {
+        r = file_durable(raw_f);              /* onto the card */
+        raw_synced = when;
+    } else {
+        r = (fflush(raw_f) != 0 || ferror(raw_f)) ? -1 : 0;
+    }
+    if (is_new) dir_durable("logs");      /* make the new file's dirent durable */
+    if (r != 0) {                          /* reopen (and re-probe) next time */
+        fclose(raw_f);
+        raw_f = NULL;
+        return -1;
+    }
+
+    /* the stored row into the minute summary */
+    dd_rec_t rec;
+    rec.t = when;
+    rec.records = 1;
+    for (int i = 0; i < CH_TOTAL; i++) {
+        rec.avg[i] = rec.mn[i] = rec.mx[i] = val[i];
+        snprintf(rec.st[i], sizeof(rec.st[i]), "%s", status_txt(st[i]));
+        rec.n[i] = dd_st_valid(rec.st[i]);
+    }
+    time_t minute = when - tm->tm_sec;
+    if (sum_have && sum_acc.minute != minute) sum_flush();
+    if (!sum_have) {
+        dd_acc_reset(&sum_acc, minute);
+        sum_have = 1;
+    }
+    dd_acc_add(&sum_acc, &rec);
+    memcpy(sum_tags, tags, sizeof(sum_tags));
+    return 0;
+}
+
+/* process exit (service stop): store the minute in progress and close */
+static void logger_atexit(void)
+{
+    pthread_mutex_lock(&lg_mx);       /* stays held: nothing is written after */
+    sum_flush();
+    if (raw_f) {
+        file_durable(raw_f);
+        fclose(raw_f);
+        raw_f = NULL;
+    }
 }
 
 /* Time of the newest stored sample (0 if none): the last row of the newest
@@ -220,9 +317,10 @@ static time_t newest_sample_time(void) { return 0; }
  * logs/events-YYYY-MM-DD.csv, logs/alarms-YYYY-MM-DD.csv) older than
  * LOG_RETENTION_DAYS. Only names matching the dated pattern exactly are
  * touched - anything else in logs/ is left strictly alone. */
-/* at most this many files (3 per day: data, alarms, events) per pass; the
- * pass runs once a day, so a wrong clock can never empty the store at once */
-#define RETENTION_MAX_FILES 9
+/* at most this many files (4 per day: data, summary, alarms, events) per
+ * pass; the pass runs once a day, so a wrong clock can never empty the store
+ * at once */
+#define RETENTION_MAX_FILES 12
 
 #ifndef _WIN32
 static int log_file_age_days(const char *name, time_t now)
@@ -230,6 +328,8 @@ static int log_file_age_days(const char *name, time_t now)
     const char *d = name;
     if (!strncmp(name, "events-", 7) || !strncmp(name, "alarms-", 7))
         d = name + 7;
+    else if (!strncmp(name, "sum-", 4))
+        d = name + 4;
 
     /* must be exactly "YYYY-MM-DD.csv" and nothing more */
     if (strlen(d) != 14 || strcmp(d + 10, ".csv")) return -1;
@@ -337,6 +437,7 @@ static void disk_ensure_space(const char *today_str)
         char ds[11], p[300];
         if (!oldest_log_date(today_str, ds)) break;   /* nothing older to drop */
         snprintf(p, sizeof(p), "logs/%s.csv", ds);        remove(p);
+        snprintf(p, sizeof(p), "logs/sum-%s.csv", ds);    remove(p);
         snprintf(p, sizeof(p), "logs/events-%s.csv", ds); remove(p);
         snprintf(p, sizeof(p), "logs/alarms-%s.csv", ds); remove(p);
         event_log("SYSTEM", "Storage full: deleted oldest logs for %s", ds);
@@ -354,6 +455,18 @@ static void disk_ensure_space(const char *t) { (void)t; }
  * is the boundary itself, so the CSV rows line up exactly. */
 static time_t last_written;   /* boundary of the newest stored row */
 
+/* wake just after the next whole second: at a 1 s interval a plain 1000 ms
+ * sleep drifts and every few minutes skips a second */
+static void sleep_to_next_second(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) { msleep(1000); return; }
+    long ms = 1000 - (long)(ts.tv_nsec / 1000000) + 20;
+    if (ms < 20) ms = 20;
+    if (ms > 1020) ms = 1020;
+    msleep((int)ms);
+}
+
 static void *logger_thread(void *arg)
 {
     (void)arg;
@@ -361,10 +474,11 @@ static void *logger_thread(void *arg)
     long last_rot_day = -1;
     int  write_fail = 0;
     while (1) {
-        msleep(1000);
+        sleep_to_next_second();
 
         int iv = g_cfg.store_interval;
-        if (iv < 60) iv = 60;          /* minimum interval: 1 minute */
+        if (iv < 1) iv = 1;            /* 1 s .. 1 h */
+        if (iv > 3600) iv = 3600;
 
         time_t now = time(NULL);
         struct tm tm;
@@ -378,6 +492,12 @@ static void *logger_thread(void *arg)
             last_rot_day = day;
             logger_rotate();
         }
+
+        /* close the minute summary once its minute is over (slow
+         * intervals have no next row inside the minute to do it) */
+        pthread_mutex_lock(&lg_mx);
+        if (sum_have && now >= sum_acc.minute + 61) sum_flush();
+        pthread_mutex_unlock(&lg_mx);
 
         if (last_slot < 0) {           /* boot: wait for a boundary */
             last_slot = slot;
@@ -403,8 +523,10 @@ static void *logger_thread(void *arg)
                 clk_suspect = 0;
                 event_log("SYSTEM", "Clock OK again - logging resumed");
             }
+            pthread_mutex_lock(&lg_mx);
             disk_ensure_space(today_str);     /* free space before writing */
-            int ok = (write_sample(stamp) == 0);
+            int ok = (write_sample(stamp, iv) == 0);
+            pthread_mutex_unlock(&lg_mx);
             if (ok) last_written = stamp;
             /* one failed row can be a glitch; two in a row is a fault */
             write_fail = ok ? 0 : write_fail + 1;
@@ -431,6 +553,20 @@ void logger_init(void)
     }
 
     logger_rotate();               /* prune stale logs at boot */
+
+    {   /* first start with summaries (or a summary lost): build today's from
+         * the record file so the charts show the whole day */
+        time_t now = time(NULL);
+        struct tm tmv;
+        loc_time(&now, &tmv);
+        char day[11], sp[64], rp[64];
+        dd_day_str(now, day);
+        dd_sum_path(sp, sizeof(sp), day);
+        dd_raw_path(rp, sizeof(rp), day);
+        if (dd_file_size(sp) < 0 && dd_file_size(rp) > 0)
+            dd_sum_rebuild(day, now - tmv.tm_sec);
+    }
+    atexit(logger_atexit);
 
     {   /* free-space safety check before the first sample is ever written */
         time_t now = time(NULL);

@@ -2,6 +2,9 @@
 #include "alarm.h"
 #include "pdf.h"
 #include "data_model.h"
+#include "daydata.h"
+#include "report.h"
+#include "events.h"
 #include "config.h"
 #include "version.h"
 #include "users.h"
@@ -10,12 +13,19 @@
 #include <stdlib.h>
 #include <time.h>
 #include <math.h>
+#include <pthread.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 
 int usb_find(char *out, size_t n)
 {
+#ifdef RECORDER_SIM
+    /* PC simulator: a folder can stand in for the USB stick */
+    const char *ov = getenv("PR40_USB_DIR");
+    if (ov && *ov) { snprintf(out, n, "%s", ov); return 1; }
+#endif
     DWORD mask = GetLogicalDrives();
     for (int i = 2; i < 26; i++) {          /* skip A: B: */
         if (!(mask & (1u << i))) continue;
@@ -28,6 +38,8 @@ int usb_find(char *out, size_t n)
     }
     return 0;
 }
+
+static int file_sync(FILE *f) { return _commit(_fileno(f)); }
 
 #else
 #include <dirent.h>
@@ -79,123 +91,212 @@ int usb_find(char *out, size_t n)
     if (scan_mounts("/run/media", out, n, 1)) return 1;
     return 0;
 }
+
+static int file_sync(FILE *f) { return fsync(fileno(f)); }
 #endif
 
-static time_t parse_row_time(const char *line)
+/* ---- job state ----------------------------------------------------------
+ * One export at a time, on its own thread. The exports below read the
+ * progress / cancel words; only the job thread runs them. */
+static volatile int job_pm;          /* progress 0..1000 */
+static volatile int job_cancel;
+static char job_step[48];            /* "Part 2", "Writing PDF" ... */
+
+static pthread_mutex_t job_mx = PTHREAD_MUTEX_INITIALIZER;
+static int    job_running, job_finished, job_rc, job_kind;
+static time_t job_t0, job_t1;
+static char   job_msg[160];
+
+/* everything the stick may refuse shows up here: flush, ferror, fsync and
+ * fclose all have to succeed before a file counts as written */
+static int close_checked(FILE *f)
 {
-    struct tm tm = {0};
-    if (sscanf(line, "%4d-%2d-%2d %2d:%2d:%2d",
-               &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-               &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
-        return (time_t)-1;
-    tm.tm_year -= 1900;
-    tm.tm_mon  -= 1;
-    tm.tm_isdst = -1;
-    return mktime(&tm);
+    int bad = fflush(f) != 0 || ferror(f);
+    if (!bad && file_sync(f) != 0) bad = 1;
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
 }
 
+static int range_ok(time_t t0, time_t t1, char *msg, size_t msglen)
+{
+    if (t1 < t0) { snprintf(msg, msglen, "End is before start"); return 0; }
+    if (t1 - t0 > (time_t)DD_MAX_DAYS * 86400 + 60) {
+        snprintf(msg, msglen, "Range too long: %d days maximum per export",
+                 DD_MAX_DAYS);
+        return 0;
+    }
+    return 1;
+}
+
+static void range_name(char *dest, size_t n, const char *usb, const char *kind,
+                       time_t t0, time_t t1, int part, const char *ext)
+{
+    struct tm a = loc_tm(t0), b = loc_tm(t1);
+    char ps[16] = "";
+    if (part > 1) snprintf(ps, sizeof(ps), "_part%d", part);
+    snprintf(dest, n, "%s%s_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d%s.%s",
+             usb, kind,
+             a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
+             b.tm_year + 1900, b.tm_mon + 1, b.tm_mday, b.tm_hour, b.tm_min,
+             ps, ext);
+}
+
+/* the calendar days covering [t0, t1] */
+static int range_days(time_t t0, time_t t1, char days[][11], int max)
+{
+    int nd = 0;
+    struct tm tm = loc_tm(t0);
+    tm.tm_hour = 12; tm.tm_min = 0; tm.tm_sec = 0; tm.tm_isdst = -1;
+    for (; nd < max; tm.tm_mday++) {
+        struct tm c = tm;
+        time_t mid = mktime(&c);
+        if (mid == (time_t)-1) break;
+        dd_day_str(mid, days[nd]);
+        if (dd_day_start(days[nd]) > t1) break;
+        nd++;
+    }
+    return nd;
+}
+
+/* ---- data CSV: every stored record, in parts --------------------------- */
 int export_range(time_t t0, time_t t1, char *msg, size_t msglen)
 {
-    if (t1 < t0) { snprintf(msg, msglen, "End is before start"); return -1; }
-
+    if (!range_ok(t0, t1, msg, msglen)) return -1;
     char usb[128];
     if (!usb_find(usb, sizeof(usb))) {
         snprintf(msg, msglen, "USB drive not connected");
         return -1;
     }
 
-    struct tm a = loc_tm(t0);
-    char dest[256];
-    struct tm b = loc_tm(t1);
-    snprintf(dest, sizeof(dest),
-             "%sdata_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
-             usb,
-             a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
-             b.tm_year + 1900, b.tm_mon + 1, b.tm_mday, b.tm_hour, b.tm_min);
-
-    FILE *out = fopen(dest, "w");
-    if (!out) { snprintf(msg, msglen, "Cannot write to USB drive"); return -1; }
-
-    int rows = 0, header_done = 0;
-    char line[4096];
-
-    /* walk the day files covering the requested span */
-    for (time_t day = t0 - 86400; day <= t1 + 86400; day += 86400) {
-        struct tm dt = loc_tm(day);
-        char path[64];
-        snprintf(path, sizeof(path), "logs/%04d-%02d-%02d.csv",
-                 dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
-        FILE *in = fopen(path, "r");
-        if (!in) continue;
-
-        while (fgets(line, sizeof(line), in)) {
-            if (!strncmp(line, "timestamp", 9)) {
-                if (!header_done) { fputs(line, out); header_done = 1; }
-                continue;
-            }
-            time_t t = parse_row_time(line);
-            if (t == (time_t)-1) continue;
-            if (t >= t0 && t <= t1) { fputs(line, out); rows++; }
-        }
-        fclose(in);
+    char days[DD_MAX_DAYS + 3][11];
+    int nd = range_days(t0, t1, days, DD_MAX_DAYS + 3);
+    long total = 0, done = 0;
+    for (int i = 0; i < nd; i++) {
+        char p[64];
+        dd_raw_path(p, sizeof(p), days[i]);
+        long sz = dd_file_size(p);
+        if (sz > 0) total += sz;
     }
-    fclose(out);
 
+    static dd_reader_t rd;              /* job thread only */
+    static char header[8192];
+    char dest[300];
+    FILE *out = NULL;
+    int part = 0, bad = 0, stopped = 0;
+    long rows = 0, prow = 0;
+    header[0] = 0;
+
+    for (int di = 0; di < nd && !bad && !stopped; di++) {
+        memset(&rd, 0, sizeof(rd));
+        if (!dd_open(&rd, days[di], 0)) continue;
+        /* the day's header (tags at that time) */
+        if (fgets(rd.line, sizeof(rd.line), rd.f) &&
+            !strncmp(rd.line, "timestamp", 9)) {
+            if (!header[0]) snprintf(header, sizeof(header), "%s", rd.line);
+        } else {
+            fseek(rd.f, 0, SEEK_SET);            /* no header: read it all */
+        }
+        time_t t;
+        long n = 0;
+        while (dd_next_line(&rd, &t)) {
+            if ((++n & 1023) == 0) {
+                if (job_cancel) { stopped = 1; break; }
+                if (total > 0)
+                    job_pm = (int)((double)(done + dd_pos(&rd)) * 1000.0 / total);
+            }
+            if (t < t0 || t > t1) continue;
+            if (!out || prow >= EXPORT_PART_ROWS) {
+                if (out && close_checked(out) != 0) { out = NULL; bad = 1; break; }
+                part++;
+                range_name(dest, sizeof(dest), usb, "data", t0, t1, part, "csv");
+                out = fopen(dest, "w");
+                if (!out) { bad = 1; break; }
+                setvbuf(out, NULL, _IOFBF, 65536);
+                if (header[0]) fputs(header, out);
+                prow = 0;
+                snprintf(job_step, sizeof(job_step), "part %d", part);
+            }
+            if (fputs(rd.line, out) < 0) { bad = 1; break; }
+            rows++; prow++;
+        }
+        done += rd.size;
+        dd_close(&rd);
+    }
+    if (out && close_checked(out) != 0) bad = 1;
+
+    if (bad || stopped) {
+        /* never leave a half-written export behind */
+        for (int p = 1; p <= part; p++) {
+            range_name(dest, sizeof(dest), usb, "data", t0, t1, p, "csv");
+            remove(dest);
+        }
+        snprintf(msg, msglen, stopped ? "Export cancelled - nothing written"
+                 : "Write to USB failed (drive full or removed) - export deleted");
+        return -1;
+    }
     if (rows == 0) {
-        remove(dest);
         snprintf(msg, msglen, "No data in the selected period");
         return 0;
     }
-    snprintf(msg, msglen, "Exported %d records to USB", rows);
-    return rows;
+    if (part > 1)
+        snprintf(msg, msglen, "Exported %ld records to USB (%d files)", rows, part);
+    else
+        snprintf(msg, msglen, "Exported %ld records to USB", rows);
+    return rows > 0x7fffffffL ? 0x7fffffff : (int)rows;
 }
 
 int export_events_range(time_t t0, time_t t1, char *msg, size_t msglen)
 {
-    if (t1 < t0) { snprintf(msg, msglen, "End is before start"); return -1; }
-
+    if (!range_ok(t0, t1, msg, msglen)) return -1;
     char usb[128];
     if (!usb_find(usb, sizeof(usb))) {
         snprintf(msg, msglen, "USB drive not connected");
         return -1;
     }
-
-    struct tm a = loc_tm(t0);
-    struct tm b = loc_tm(t1);
-    char dest[256];
-    snprintf(dest, sizeof(dest),
-             "%sevents_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
-             usb,
-             a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
-             b.tm_year + 1900, b.tm_mon + 1, b.tm_mday, b.tm_hour, b.tm_min);
-
+    char dest[300];
+    range_name(dest, sizeof(dest), usb, "events", t0, t1, 1, "csv");
     FILE *out = fopen(dest, "w");
     if (!out) { snprintf(msg, msglen, "Cannot write to USB drive"); return -1; }
 
-    int rows = 0, header_done = 0;
+    char days[DD_MAX_DAYS + 3][11];
+    int nd = range_days(t0, t1, days, DD_MAX_DAYS + 3);
+    int rows = 0, header_done = 0, bad = 0;
     char line[300];
 
-    for (time_t day = t0 - 86400; day <= t1 + 86400; day += 86400) {
-        struct tm dt = loc_tm(day);
+    for (int di = 0; di < nd && !bad; di++) {
+        if (job_cancel) break;
+        job_pm = di * 1000 / (nd ? nd : 1);
         char path[64];
-        snprintf(path, sizeof(path), "logs/events-%04d-%02d-%02d.csv",
-                 dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
+        snprintf(path, sizeof(path), "logs/events-%s.csv", days[di]);
         FILE *in = fopen(path, "r");
         if (!in) continue;
-
         while (fgets(line, sizeof(line), in)) {
             if (!strncmp(line, "timestamp", 9)) {
                 if (!header_done) { fputs(line, out); header_done = 1; }
                 continue;
             }
-            time_t t = parse_row_time(line);
-            if (t == (time_t)-1) continue;
-            if (t >= t0 && t <= t1) { fputs(line, out); rows++; }
+            int Y, M, D, h, m, s;
+            if (sscanf(line, "%4d-%2d-%2d %2d:%2d:%2d", &Y, &M, &D, &h, &m, &s) != 6)
+                continue;
+            struct tm tm;
+            memset(&tm, 0, sizeof(tm));
+            tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D;
+            tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = s; tm.tm_isdst = -1;
+            time_t t = mktime(&tm);
+            if (t >= t0 && t <= t1) {
+                if (fputs(line, out) < 0) { bad = 1; break; }
+                rows++;
+            }
         }
         fclose(in);
     }
-    fclose(out);
-
+    if (close_checked(out) != 0) bad = 1;
+    if (bad || job_cancel) {
+        remove(dest);
+        snprintf(msg, msglen, job_cancel ? "Export cancelled - nothing written"
+                 : "Write to USB failed (drive full or removed) - export deleted");
+        return -1;
+    }
     if (rows == 0) {
         remove(dest);
         snprintf(msg, msglen, "No events in the selected period");
@@ -205,92 +306,64 @@ int export_events_range(time_t t0, time_t t1, char *msg, size_t msglen)
     return rows;
 }
 
-#define EXP_ALARM_MAX 500
-static alarm_rec_t exp_recs[EXP_ALARM_MAX];
+#define EXP_ALARM_MAX 2000
 
 int export_alarms_range(time_t t0, time_t t1, char *msg, size_t msglen)
 {
-    if (t1 < t0) { snprintf(msg, msglen, "End is before start"); return -1; }
-
+    if (!range_ok(t0, t1, msg, msglen)) return -1;
     char usb[128];
     if (!usb_find(usb, sizeof(usb))) {
         snprintf(msg, msglen, "USB drive not connected");
         return -1;
     }
+    alarm_rec_t *recs = (alarm_rec_t *)malloc(EXP_ALARM_MAX * sizeof(alarm_rec_t));
+    if (!recs) { snprintf(msg, msglen, "Out of memory"); return -1; }
 
-    int n = alarm_records_load(t0, t1, exp_recs, EXP_ALARM_MAX);
+    int n = alarm_records_load(t0, t1, recs, EXP_ALARM_MAX);
     if (n == 0) {
+        free(recs);
         snprintf(msg, msglen, "No alarms in the selected period");
         return 0;
     }
-
-    struct tm a = loc_tm(t0);
-    struct tm b = loc_tm(t1);
-    char dest[256];
-    snprintf(dest, sizeof(dest),
-             "%salarms_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.csv",
-             usb,
-             a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
-             b.tm_year + 1900, b.tm_mon + 1, b.tm_mday, b.tm_hour, b.tm_min);
-
+    char dest[300];
+    range_name(dest, sizeof(dest), usb, "alarms", t0, t1, 1, "csv");
     FILE *out = fopen(dest, "w");
-    if (!out) { snprintf(msg, msglen, "Cannot write to USB drive"); return -1; }
+    if (!out) { free(recs); snprintf(msg, msglen, "Cannot write to USB drive"); return -1; }
 
     fprintf(out, "channel,tag,type,value,generated,acknowledged,resolved\n");
     for (int i = 0; i < n; i++) {
-        alarm_rec_t *r = &exp_recs[i];
+        alarm_rec_t *r = &recs[i];
         fprintf(out, "%s,%s,%s,%.3f,%s,%s,%s\n",
                 r->ch, r->tag, r->type, (double)r->value,
                 r->set_ts,
                 r->ack_ts[0] ? r->ack_ts : "-",
                 r->clr_ts[0] ? r->clr_ts : "ACTIVE");
     }
-    fclose(out);
-
-    snprintf(msg, msglen, "Exported %d alarms to USB", n);
+    free(recs);
+    if (close_checked(out) != 0) {
+        remove(dest);
+        snprintf(msg, msglen, "Write to USB failed (drive full or removed) - export deleted");
+        return -1;
+    }
+    if (n == EXP_ALARM_MAX)
+        snprintf(msg, msglen, "Exported the newest %d alarms to USB", n);
+    else
+        snprintf(msg, msglen, "Exported %d alarms to USB", n);
     return n;
 }
 
 /* ---- PDF report (same content as the web dashboard export) ------------- */
-
-#define RC_MAXCH   CH_TOTAL
-#define RC_CHARTX  360
 
 static const int rc_pal[8][3] = {
     { 93,202,165},{133,183,235},{240,153,123},{237,147,177},
     {250,199,117},{175,169,236},{151,196, 89},{240,149,149}
 };
 
-static char   rc_tag[RC_MAXCH][12];
-static char   rc_unit[RC_MAXCH][8];
-static float  rc_lo[RC_MAXCH], rc_hi[RC_MAXCH];
-static float  rc_min[RC_MAXCH], rc_max[RC_MAXCH];
-static double rc_sum[RC_MAXCH];
-static long   rc_cnt[RC_MAXCH];
-static float  rc_cx[RC_CHARTX];
-static float  rc_cv[RC_CHARTX][RC_MAXCH];
-static char   rc_days[400][11];
-
-static int rc_split(char *line, char **f, int maxf)
+static void rc_fmt(float v, int dec, char *out, int n)
 {
-    int n = 0; f[n++] = line;
-    for (char *p = line; *p && n < maxf; p++)
-        if (*p == ',') { *p = 0; f[n++] = p + 1; }
-    return n;
-}
-static int rc_isnum(const char *s)
-{
-    return !strcmp(s, "OK") || !strcmp(s, "HI") || !strcmp(s, "LO");
-}
-static void rc_rstrip(char *s)
-{
-    size_t n = strlen(s);
-    while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ')) s[--n] = 0;
-}
-static void rc_fmt(float v, char *out, int n)
-{
-    if (fabsf(v) >= 1000.0f || v == (float)(long)v) snprintf(out, n, "%ld", (long)v);
-    else snprintf(out, n, "%.1f", (double)v);
+    if (dec < 0) dec = 0;
+    if (dec > 4) dec = 4;
+    snprintf(out, n, "%.*f", dec, disp_fix(v, dec));
 }
 static float rc_inforow(pdf_t *pd, float x0, float x1, float y,
                         const char *k1, const char *v1,
@@ -308,95 +381,24 @@ static float rc_inforow(pdf_t *pd, float x0, float x1, float y,
 
 int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
 {
-    if (t1 < t0) { snprintf(msg, msglen, "End is before start"); return -1; }
+    if (!range_ok(t0, t1, msg, msglen)) return -1;
     char usb[128];
     if (!usb_find(usb, sizeof(usb))) {
         snprintf(msg, msglen, "No USB drive found"); return -1;
     }
 
-    int nch = g_cfg.cards * CH_PER_GROUP;
-    if (nch < CH_PER_GROUP) nch = CH_PER_GROUP;
-    if (nch > RC_MAXCH) nch = RC_MAXCH;
-
-    data_lock();
-    for (int i = 0; i < nch; i++) {
-        snprintf(rc_tag[i],  sizeof(rc_tag[i]),  "%s", g_ch[i].tag);
-        snprintf(rc_unit[i], sizeof(rc_unit[i]), "%s", g_ch[i].unit);
-        rc_lo[i] = g_ch[i].lo; rc_hi[i] = g_ch[i].hi;
-        if (!(rc_hi[i] > rc_lo[i])) { rc_lo[i] = 0; rc_hi[i] = 1; }
-        rc_min[i] = 1e30f; rc_max[i] = -1e30f; rc_sum[i] = 0; rc_cnt[i] = 0;
-    }
-    data_unlock();
-
-    /* distinct calendar days in the range */
-    int nd = 0; char prev[11] = "";
-    for (time_t d = t0; d <= t1 + 86400 && nd < 400; d += 86400) {
-        struct tm dt = loc_tm(d);
-        char ds[11];
-        snprintf(ds, sizeof(ds), "%04d-%02d-%02d",
-                 dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
-        if (strcmp(ds, prev)) { strcpy(rc_days[nd++], ds); strcpy(prev, ds); }
-    }
-
-    char line[4096]; char *f[1 + 2 * RC_MAXCH];
-    long total = 0;
-
-    /* pass 1: per-channel min/max/avg + record count */
-    for (int di = 0; di < nd; di++) {
-        char path[64];
-        snprintf(path, sizeof(path), "logs/%s.csv", rc_days[di]);
-        FILE *in = fopen(path, "r"); if (!in) continue;
-        while (fgets(line, sizeof(line), in)) {
-            if (!strncmp(line, "timestamp", 9)) continue;
-            time_t t = parse_row_time(line);
-            if (t == (time_t)-1 || t < t0 || t > t1) continue;
-            rc_rstrip(line);
-            int nf = rc_split(line, f, 1 + 2 * RC_MAXCH);
-            for (int i = 0; i < nch; i++) {
-                int sc = 2 + 2 * i; if (sc >= nf) break;
-                if (!rc_isnum(f[sc])) continue;
-                float v = (float)atof(f[1 + 2 * i]);
-                if (v < rc_min[i]) rc_min[i] = v;
-                if (v > rc_max[i]) rc_max[i] = v;
-                rc_sum[i] += v; rc_cnt[i]++;
-            }
-            total++;
-        }
-        fclose(in);
-    }
-    if (total == 0) {
-        snprintf(msg, msglen, "No data in the selected period"); return 0;
-    }
-
-    /* pass 2: collect down-sampled chart points across the whole range */
-    long stepc = total / RC_CHARTX; if (stepc < 1) stepc = 1;
-    double span = (double)(t1 - t0); if (span <= 0) span = 1;
-    int cn = 0; long ri = 0;
-    for (int di = 0; di < nd && cn < RC_CHARTX; di++) {
-        char path[64];
-        snprintf(path, sizeof(path), "logs/%s.csv", rc_days[di]);
-        FILE *in = fopen(path, "r"); if (!in) continue;
-        while (fgets(line, sizeof(line), in) && cn < RC_CHARTX) {
-            if (!strncmp(line, "timestamp", 9)) continue;
-            time_t t = parse_row_time(line);
-            if (t == (time_t)-1 || t < t0 || t > t1) continue;
-            if ((ri++ % stepc) != 0) continue;
-            rc_rstrip(line);
-            int nf = rc_split(line, f, 1 + 2 * RC_MAXCH);
-            rc_cx[cn] = (float)(((double)(t - t0)) / span);
-            for (int i = 0; i < nch; i++) {
-                int sc = 2 + 2 * i;
-                rc_cv[cn][i] = (sc < nf && rc_isnum(f[sc]))
-                             ? (float)atof(f[1 + 2 * i]) : NAN;
-            }
-            cn++;
-        }
-        fclose(in);
-    }
+    /* reading the data is ~90 % of the work (export_job_poll scales it) */
+    snprintf(job_step, sizeof(job_step), "reading data");
+    report_t *R = report_build(t0, t1, &job_pm, &job_cancel, msg, msglen);
+    if (!R) return -1;
+    if (R->records == 0) { report_free(R); return 0; }
+    job_pm = 900;
+    snprintf(job_step, sizeof(job_step), "writing PDF");
 
     pdf_t *pd = pdf_new();
-    if (!pd) { snprintf(msg, msglen, "Out of memory"); return -1; }
+    if (!pd) { report_free(R); snprintf(msg, msglen, "Out of memory"); return -1; }
 
+    const int nch = R->nch;
     const float PW = 595, PH = 842, M = 40;
     const float LW = 842, LH = 595;
 
@@ -406,7 +408,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
              nt.tm_year + 1900, nt.tm_mon + 1, nt.tm_mday,
              nt.tm_hour, nt.tm_min, nt.tm_sec);
     struct tm a = loc_tm(t0), b = loc_tm(t1);
-    char per[80], gen[40], sbuf[24], dbuf[16];
+    char per[80], gen[40], sbuf[24], dbuf[16], ivb[16], ivs[48];
     snprintf(per, sizeof(per),
              "%04d-%02d-%02d %02d:%02d  to  %04d-%02d-%02d %02d:%02d",
              a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
@@ -414,8 +416,11 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     snprintf(gen, sizeof(gen), "%04d-%02d-%02d %02d:%02d:%02d",
              nt.tm_year + 1900, nt.tm_mon + 1, nt.tm_mday,
              nt.tm_hour, nt.tm_min, nt.tm_sec);
-    snprintf(sbuf, sizeof(sbuf), "%ld", total);
-    snprintf(dbuf, sizeof(dbuf), "%d", nd);
+    snprintf(sbuf, sizeof(sbuf), "%ld", R->records);
+    snprintf(dbuf, sizeof(dbuf), "%d", R->days);
+    report_iv_text(R->interval, ivb, sizeof(ivb));
+    if (R->aggregated) snprintf(ivs, sizeof(ivs), "%s averages", ivb);
+    else               snprintf(ivs, sizeof(ivs), "every record");
     const char *brand = g_cfg.brand[0] ? g_cfg.brand : "JETPACE Technologies";
     const char *model = g_cfg.model[0] ? g_cfg.model : "PR-40 Paperless Recorder";
 
@@ -435,9 +440,10 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     y = rc_inforow(pd, M, PW - M, y, "Instrument", model, "Records", sbuf);
     y = rc_inforow(pd, M, PW - M, y, "Generated", gen, "Days", dbuf);
     y = rc_inforow(pd, M, PW - M, y, "Period", per, NULL, NULL);
+    y = rc_inforow(pd, M, PW - M, y, "Readings", ivs, NULL, NULL);
 
     y += 18;
-    pdf_text(pd, M, y, 12, 1, 13, 27, 42, "Summary"); y += 14;
+    pdf_text(pd, M, y, 12, 1, 13, 27, 42, "Summary (all stored records)"); y += 14;
     pdf_fill(pd, M, y, PW - 2 * M, 16, 238, 243, 247);
     pdf_text(pd, M + 2, y + 11, 8, 1, 13, 27, 42, "Ch");
     pdf_text(pd, M + 40, y + 11, 8, 1, 13, 27, 42, "Tag");
@@ -448,16 +454,20 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     pdf_text_right(pd, PW - M, y + 11, 8, 1, 13, 27, 42, "Samples");
     y += 16;
     for (int i = 0; i < nch; i++) {
-        char cb[8]; snprintf(cb, sizeof(cb), "CH%d", i + 1);
+        if (y > PH - M - 20) {                 /* 40 channels: continue */
+            pdf_page(pd, PW, PH);
+            y = M;
+        }
+        char cb[16]; snprintf(cb, sizeof(cb), "CH%d", i + 1);
         pdf_text(pd, M + 2, y + 11, 8, 0, 60, 60, 60, cb);
-        pdf_text(pd, M + 40, y + 11, 8, 0, 20, 20, 20, rc_tag[i]);
-        pdf_text(pd, M + 150, y + 11, 8, 0, 120, 120, 120, rc_unit[i]);
-        if (rc_cnt[i] > 0) {
-            char mn[16], mx[16], av[16], sm[16];
-            rc_fmt(rc_min[i], mn, sizeof(mn));
-            rc_fmt(rc_max[i], mx, sizeof(mx));
-            rc_fmt((float)(rc_sum[i] / (double)rc_cnt[i]), av, sizeof(av));
-            snprintf(sm, sizeof(sm), "%ld", rc_cnt[i]);
+        pdf_text(pd, M + 40, y + 11, 8, 0, 20, 20, 20, R->tag[i]);
+        pdf_text(pd, M + 150, y + 11, 8, 0, 120, 120, 120, R->unit[i]);
+        if (R->cnt[i] > 0) {
+            char mn[24], mx[24], av[24], sm[16];
+            rc_fmt(R->mn[i], R->dec[i], mn, sizeof(mn));
+            rc_fmt(R->mx[i], R->dec[i], mx, sizeof(mx));
+            rc_fmt((float)(R->sum[i] / (double)R->cnt[i]), R->dec[i], av, sizeof(av));
+            snprintf(sm, sizeof(sm), "%ld", R->cnt[i]);
             pdf_text_right(pd, M + 300, y + 11, 8, 0, 20, 20, 20, mn);
             pdf_text_right(pd, M + 370, y + 11, 8, 0, 20, 20, 20, mx);
             pdf_text_right(pd, M + 440, y + 11, 8, 0, 20, 20, 20, av);
@@ -469,7 +479,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
         y += 16;
     }
 
-    /* ---------- trend page (landscape) ---------- */
+    /* ---------- trend page (landscape): min/max envelope per column ---- */
     pdf_page(pd, LW, LH);
     pdf_text(pd, M, M + 12, 13, 1, 13, 27, 42,
              "Trend  (normalized to each channel's range)");
@@ -482,25 +492,34 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
         pdf_text_right(pd, cx0 - 4, yy + 3, 8, 0, 120, 120, 120, pc);
     }
     {
-        static float pts[RC_CHARTX * 2];
+        static float pts[RPT_COLS * 4];
         for (int i = 0; i < nch; i++) {
+            float span = R->hi[i] - R->lo[i];
             int m = 0;
-            for (int k = 0; k < cn; k++) {
-                float v = rc_cv[k][i]; if (isnan(v)) continue;
-                float fr = (v - rc_lo[i]) / (rc_hi[i] - rc_lo[i]);
-                if (fr < 0) fr = 0; if (fr > 1) fr = 1;
-                pts[2 * m] = cx0 + cw * rc_cx[k];
-                pts[2 * m + 1] = cy0 + chh * (1.0f - fr);
-                m++;
+            for (int k = 0; k <= RPT_COLS; k++) {
+                int ok = k < RPT_COLS && R->cok[k][i];
+                if (!ok) {                       /* a gap ends the segment */
+                    if (m >= 2)
+                        pdf_polyline(pd, pts, m, 0.9f, rc_pal[i%8][0],
+                                     rc_pal[i%8][1], rc_pal[i%8][2]);
+                    m = 0;
+                    continue;
+                }
+                float x = cx0 + cw * (k + 0.5f) / RPT_COLS;
+                float f1 = (R->cmn[k][i] - R->lo[i]) / span;
+                float f2 = (R->cmx[k][i] - R->lo[i]) / span;
+                f1 = f1 < 0 ? 0 : f1 > 1 ? 1 : f1;
+                f2 = f2 < 0 ? 0 : f2 > 1 ? 1 : f2;
+                pts[2 * m] = x; pts[2 * m + 1] = cy0 + chh * (1.0f - f1); m++;
+                if (f2 != f1) {
+                    pts[2 * m] = x; pts[2 * m + 1] = cy0 + chh * (1.0f - f2); m++;
+                }
             }
-            if (m >= 2)
-                pdf_polyline(pd, pts, m, 1.2f,
-                             rc_pal[i%8][0], rc_pal[i%8][1], rc_pal[i%8][2]);
         }
     }
     for (int k = 0; k <= 6; k++) {
         float fr = k / 6.0f; time_t tt = t0 + (time_t)(fr * (double)(t1 - t0));
-        struct tm xt = loc_tm(tt); char xl[20];
+        struct tm xt = loc_tm(tt); char xl[48];
         snprintf(xl, sizeof(xl), "%02d-%02d %02d:%02d",
                  xt.tm_mon + 1, xt.tm_mday, xt.tm_hour, xt.tm_min);
         pdf_text(pd, cx0 + cw * fr - 24, cy0 + chh + 14, 7.5f, 0,
@@ -509,7 +528,7 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     {
         float lx = M, ly = cy0 + chh + 34;
         for (int i = 0; i < nch; i++) {
-            char lg[24]; snprintf(lg, sizeof(lg), "CH%d %s", i + 1, rc_tag[i]);
+            char lg[32]; snprintf(lg, sizeof(lg), "CH%d %s", i + 1, R->tag[i]);
             pdf_fill(pd, lx, ly - 8, 9, 9,
                      rc_pal[i%8][0], rc_pal[i%8][1], rc_pal[i%8][2]);
             pdf_text(pd, lx + 12, ly, 7.5f, 0, 40, 40, 40, lg);
@@ -518,71 +537,73 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
         }
     }
 
-    /* ---------- per-day readings pages (landscape) ---------- */
-    float timeW = 66;
-    float colw = (LW - 2 * M - timeW) / (float)nch;
-    if (colw > 60) colw = 60; if (colw < 24) colw = 24;
-    float tblw = timeW + colw * nch;
-    float fs = colw < 34 ? 6.5f : 7.5f;
+    /* ---------- readings pages (landscape), per day, channel blocks ---- */
+    const int BLK = 20;                          /* channels per table */
     const int ROWS_PP = 36;
-
-    for (int di = 0; di < nd; di++) {
-        char path[64];
-        snprintf(path, sizeof(path), "logs/%s.csv", rc_days[di]);
-        FILE *in = fopen(path, "r"); if (!in) continue;
-        long drows = 0;
-        while (fgets(line, sizeof(line), in)) {
-            if (!strncmp(line, "timestamp", 9)) continue;
-            time_t t = parse_row_time(line);
-            if (t != (time_t)-1 && t >= t0 && t <= t1) drows++;
+    const float timeW = 66;
+    int r0 = 0;
+    while (r0 < R->nrows) {
+        if (job_cancel) break;
+        /* rows of one calendar day */
+        char dstr[11];
+        dd_day_str(R->rows[r0].t, dstr);
+        int r1 = r0;
+        while (r1 < R->nrows) {
+            char d2[11];
+            dd_day_str(R->rows[r1].t, d2);
+            if (strcmp(d2, dstr)) break;
+            r1++;
         }
-        fclose(in);
-        if (drows == 0) continue;
-        /* cap each day at ~3 pages (108 rows) so the report stays compact */
-        long dstep = (drows + 107) / 108; if (dstep < 1) dstep = 1;
+        long drec = 0;
+        for (int k = r0; k < r1; k++) drec += R->rows[k].records;
 
-        in = fopen(path, "r"); if (!in) continue;
-        int rowc = 0, page_open = 0; long idx = 0; float ry = 0;
-        while (fgets(line, sizeof(line), in)) {
-            if (!strncmp(line, "timestamp", 9)) continue;
-            time_t t = parse_row_time(line);
-            if (t == (time_t)-1 || t < t0 || t > t1) continue;
-            if ((idx++ % dstep) != 0) continue;
-            if (!page_open || rowc >= ROWS_PP) {
-                pdf_page(pd, LW, LH); page_open = 1; rowc = 0;
-                pdf_text(pd, M, M + 12, 12, 1, 13, 27, 42, rc_days[di]);
-                char sub[48];
-                snprintf(sub, sizeof(sub), "%ld records%s",
-                         drows, dstep > 1 ? "  (sampled)" : "");
-                pdf_text(pd, M + 120, M + 12, 9, 0, 120, 120, 120, sub);
-                ry = M + 24;
-                pdf_fill(pd, M, ry, tblw, 14, 238, 243, 247);
-                pdf_text(pd, M + 2, ry + 10, fs, 1, 13, 27, 42, "Time");
-                for (int i = 0; i < nch; i++) {
-                    char h[10]; snprintf(h, sizeof(h), "CH%d", i + 1);
-                    pdf_text_right(pd, M + timeW + colw * (i + 1) - 2,
-                                   ry + 10, fs, 1, 13, 27, 42, h);
+        for (int c0 = 0; c0 < nch; c0 += BLK) {
+            int c1 = c0 + BLK < nch ? c0 + BLK : nch, bn = c1 - c0;
+            float colw = (LW - 2 * M - timeW) / (float)bn;
+            if (colw > 60) colw = 60;
+            float tblw = timeW + colw * bn;
+            float fs = colw < 34 ? 6.5f : 7.5f;
+            int rowc = ROWS_PP;
+            float ry = 0;
+            for (int k = r0; k < r1; k++) {
+                if (rowc >= ROWS_PP) {
+                    pdf_page(pd, LW, LH);
+                    rowc = 0;
+                    pdf_text(pd, M, M + 12, 12, 1, 13, 27, 42, dstr);
+                    char sub[96];
+                    if (nch > BLK)
+                        snprintf(sub, sizeof(sub), "%ld records - %s - CH%d to CH%d",
+                                 drec, ivs, c0 + 1, c1);
+                    else
+                        snprintf(sub, sizeof(sub), "%ld records - %s", drec, ivs);
+                    pdf_text(pd, M + 80, M + 12, 9, 0, 120, 120, 120, sub);
+                    ry = M + 24;
+                    pdf_fill(pd, M, ry, tblw, 14, 238, 243, 247);
+                    pdf_text(pd, M + 2, ry + 10, fs, 1, 13, 27, 42, "Time");
+                    for (int i = c0; i < c1; i++) {
+                        char h[16]; snprintf(h, sizeof(h), "CH%d", i + 1);
+                        pdf_text_right(pd, M + timeW + colw * (i - c0 + 1) - 2,
+                                       ry + 10, fs, 1, 13, 27, 42, h);
+                    }
+                    ry += 14;
                 }
-                ry += 14;
+                const rpt_row_t *w = &R->rows[k];
+                struct tm rt = loc_tm(w->t); char tbuf[12];
+                snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d",
+                         rt.tm_hour, rt.tm_min, rt.tm_sec);
+                pdf_text(pd, M + 2, ry + 10, fs, 0, 60, 60, 60, tbuf);
+                for (int i = c0; i < c1; i++) {
+                    char cell[24];
+                    if (dd_st_valid(w->st[i])) rc_fmt(w->v[i], R->dec[i], cell, sizeof(cell));
+                    else snprintf(cell, sizeof(cell), "%s", w->st[i]);
+                    pdf_text_right(pd, M + timeW + colw * (i - c0 + 1) - 2,
+                                   ry + 10, fs, 0, 30, 30, 30, cell);
+                }
+                pdf_line(pd, M, ry + 13, M + tblw, ry + 13, 0.25f, 225);
+                ry += 13; rowc++;
             }
-            struct tm rt = loc_tm(t); char tbuf[12];
-            snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d",
-                     rt.tm_hour, rt.tm_min, rt.tm_sec);
-            rc_rstrip(line);
-            int nf = rc_split(line, f, 1 + 2 * RC_MAXCH);
-            pdf_text(pd, M + 2, ry + 10, fs, 0, 60, 60, 60, tbuf);
-            for (int i = 0; i < nch; i++) {
-                int sc = 2 + 2 * i; char cell[12];
-                if (sc < nf && rc_isnum(f[sc]))
-                    rc_fmt((float)atof(f[1 + 2 * i]), cell, sizeof(cell));
-                else snprintf(cell, sizeof(cell), "%s", (sc < nf) ? f[sc] : "-");
-                pdf_text_right(pd, M + timeW + colw * (i + 1) - 2,
-                               ry + 10, fs, 0, 30, 30, 30, cell);
-            }
-            pdf_line(pd, M, ry + 13, M + tblw, ry + 13, 0.25f, 225);
-            ry += 13; rowc++;
         }
-        fclose(in);
+        r0 = r1;
     }
 
     /* ---------- signature / approval page (portrait) ---------- */
@@ -629,6 +650,12 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
       "at acquisition. Any alteration of this printout voids its validity."
     };
     for (int i = 0; i < 5; i++) { pdf_text(pd, M, sy, 8.5f, 0, 70, 70, 70, stmt[i]); sy += 13; }
+    if (R->aggregated) {
+        char an[160];
+        snprintf(an, sizeof(an), "Reading tables show %s of the stored records; the summary "
+                 "statistics and the trend cover every record.", ivs);
+        sy += 4; pdf_text(pd, M, sy, 8.5f, 0, 70, 70, 70, an); sy += 13;
+    }
     if (signer) {
         char es[140];
         snprintf(es, sizeof(es), "Prepared row electronically signed by %s (%s),"
@@ -636,18 +663,135 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
                  " trail.", signer, srole);
         sy += 4; pdf_text(pd, M, sy, 8.5f, 0, 40, 120, 60, es); sy += 13;
     }
-    { char idl[96]; snprintf(idl, sizeof(idl), "Report ID: %s     Generated: %s", rid, gen);
+    { char idl[128]; snprintf(idl, sizeof(idl), "Report ID: %s     Generated: %s", rid, gen);
       pdf_text(pd, M, sy + 8, 8, 0, 150, 150, 150, idl); }
 
+    long total = R->records;
+    int days = R->days;
+    report_free(R);
+    if (job_cancel) {
+        pdf_free(pd);
+        snprintf(msg, msglen, "Export cancelled - nothing written");
+        return -1;
+    }
+
     /* ---------- save to USB ---------- */
+    job_pm = 950;
     char dest[300];
-    snprintf(dest, sizeof(dest),
-             "%sreport_%04d%02d%02d-%02d%02d_%04d%02d%02d-%02d%02d.pdf",
-             usb, a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min,
-             b.tm_year + 1900, b.tm_mon + 1, b.tm_mday, b.tm_hour, b.tm_min);
+    range_name(dest, sizeof(dest), usb, "report", t0, t1, 1, "pdf");
     int rc = pdf_save(pd, dest);
     pdf_free(pd);
-    if (rc != 0) { snprintf(msg, msglen, "Cannot write PDF to USB"); return -1; }
-    snprintf(msg, msglen, "Report saved to USB: %ld records, %d day(s)", total, nd);
-    return (int)total;
+    if (rc != 0) {
+        remove(dest);
+        snprintf(msg, msglen, "Cannot write PDF to USB (drive full or removed)");
+        return -1;
+    }
+    snprintf(msg, msglen, "Report saved to USB: %ld records, %d day(s)", total, days);
+    return total > 0x7fffffffL ? 0x7fffffff : (int)total;
+}
+
+/* ---- background job ------------------------------------------------------ */
+
+static void *job_thread(void *arg)
+{
+    (void)arg;
+    char msg[160];
+    int kind;
+    time_t t0, t1;
+    pthread_mutex_lock(&job_mx);
+    kind = job_kind; t0 = job_t0; t1 = job_t1;
+    pthread_mutex_unlock(&job_mx);
+
+    int rc;
+    switch (kind) {
+    case EXPORT_ALARMS: rc = export_alarms_range(t0, t1, msg, sizeof(msg)); break;
+    case EXPORT_EVENTS: rc = export_events_range(t0, t1, msg, sizeof(msg)); break;
+    case EXPORT_PDF:    rc = export_report_pdf(t0, t1, msg, sizeof(msg));   break;
+    default:            rc = export_range(t0, t1, msg, sizeof(msg));        break;
+    }
+    if (rc > 0)
+        event_log("EXPORT", "%s%s", kind == EXPORT_PDF ? "PDF report - " : "", msg);
+
+    pthread_mutex_lock(&job_mx);
+    snprintf(job_msg, sizeof(job_msg), "%s", msg);
+    job_rc = rc;
+    job_running = 0;
+    job_finished = 1;
+    pthread_mutex_unlock(&job_mx);
+    return NULL;
+}
+
+int export_job_start(int kind, time_t t0, time_t t1, char *msg, size_t msglen)
+{
+    if (!range_ok(t0, t1, msg, msglen)) return -1;
+    char usb[128];
+    if (!usb_find(usb, sizeof(usb))) {
+        snprintf(msg, msglen, "USB drive not connected");
+        return -1;
+    }
+    pthread_mutex_lock(&job_mx);
+    if (job_running) {
+        pthread_mutex_unlock(&job_mx);
+        snprintf(msg, msglen, "An export is already running");
+        return -1;
+    }
+    job_running = 1;
+    job_finished = 0;
+    job_kind = kind; job_t0 = t0; job_t1 = t1;
+    job_pm = 0; job_cancel = 0; job_step[0] = 0;
+    pthread_mutex_unlock(&job_mx);
+
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &at, job_thread, NULL);
+    pthread_attr_destroy(&at);
+    if (e != 0) {
+        pthread_mutex_lock(&job_mx);
+        job_running = 0;
+        pthread_mutex_unlock(&job_mx);
+        snprintf(msg, msglen, "Cannot start the export");
+        return -1;
+    }
+    snprintf(msg, msglen, "Export started");
+    return 0;
+}
+
+int export_job_poll(int *permille, char *msg, size_t msglen, int *rc)
+{
+    int st = 0;
+    pthread_mutex_lock(&job_mx);
+    if (job_running) {
+        st = 1;
+        int pm = job_pm;
+        if (job_kind == EXPORT_PDF && !strcmp(job_step, "reading data"))
+            pm = pm * 9 / 10;
+        if (pm < 0) pm = 0;
+        if (pm > 1000) pm = 1000;
+        if (permille) *permille = pm;
+        snprintf(msg, msglen, "%s %d%%%s%s%s",
+                 job_kind == EXPORT_PDF ? "Building PDF report..." : "Exporting...",
+                 pm / 10, job_step[0] ? " (" : "", job_step,
+                 job_step[0] ? ")" : "");
+        if (job_cancel) snprintf(msg, msglen, "Cancelling...");
+    } else if (job_finished) {
+        st = 2;
+        job_finished = 0;
+        snprintf(msg, msglen, "%s", job_msg);
+        if (rc) *rc = job_rc;
+        if (permille) *permille = 1000;
+    }
+    pthread_mutex_unlock(&job_mx);
+    return st;
+}
+
+void export_job_cancel(void) { job_cancel = 1; }
+
+int export_job_busy(void)
+{
+    pthread_mutex_lock(&job_mx);
+    int b = job_running;
+    pthread_mutex_unlock(&job_mx);
+    return b;
 }

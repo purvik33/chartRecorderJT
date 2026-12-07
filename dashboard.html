@@ -506,9 +506,13 @@ td .st.clr{background:rgba(65,214,156,.14);color:var(--ok)}
         <label class="dl-lbl">To <input type="date" id="dl-to"></label>
         <label class="dl-lbl">Find day <input type="search" id="dl-search" placeholder="e.g. 2026-07-23"></label>
         <button class="btn" id="dl-show">Show</button>
+        <label class="dl-lbl">CSV <select id="dl-res"><option value="all">Every record</option><option value="min">1-minute averages</option></select></label>
         <button class="btn primary" id="dl-proc">Download range as CSV</button>
         <button class="btn" id="dl-pdf">Download PDF</button>
       </div>
+      <div class="sub" style="margin:4px 0 10px">Up to 31 days per CSV or PDF. At a 1 s store
+        interval a day is about 86,400 rows; a spreadsheet opens about a million rows (~11 days),
+        so use 1-minute averages for longer ranges.</div>
       <div id="dl-body"></div>
     </section>
 
@@ -775,7 +779,8 @@ function buildSelectors(ch){
 /* ============================================================
    CSV LOADING (cached per day)
    ============================================================ */
-const csvCache={};   // day -> {rows,hdr,size,tail,ver,promise}
+const csvCache={};   // day -> {rows,hdr,size,tail,ver,promise,src}
+const DAY_BIG=4*1024*1024;   // a record file above this: chart the summary
 /* Load a day's CSV once; on a forced reload ask only for the bytes after
    what we already have (HTTP Range). A full day is ~1440 rows - fetching and
    re-parsing it every 10 s made the page stutter on tablets. c.changed tells
@@ -790,8 +795,17 @@ async function loadCsv(day,force){
   c.promise=(async()=>{
     c.changed=false;
     try{
+      /* which file: a day stored every few seconds is up to 45 MB, so the
+         charts read its one-minute summary (1,440 rows) instead. Asked once,
+         and again only while a growing record file passes the size limit. */
+      if(c.src===undefined||(c.src===""&&c.size>DAY_BIG)){
+        let src="";
+        try{const q=await fetch(`/api/dayinfo?d=${day}`);
+          if(q.ok){const j=await q.json();if(j.use_sum)src="sum-";}}catch(e){}
+        if(src!==c.src){if(c.src!==undefined){c.rows=null;c.size=0;c.tail="";}c.src=src;}
+      }
       const incr=!!(c.rows&&c.size>0);
-      const r=await fetch(`/logs/${day}.csv`,incr?{headers:{Range:`bytes=${c.size}-`}}:{});
+      const r=await fetch(`/logs/${c.src}${day}.csv`,incr?{headers:{Range:`bytes=${c.size}-`}}:{});
       if(!r.ok)throw 0;
       const fsz=parseInt(r.headers.get("X-File-Size")||"-1",10);
       const txt=await r.text();
@@ -836,14 +850,22 @@ function decimate(pts,cols){
   return out;
 }
 
-/* extract series for channel index i => [{t,v}] using numeric samples */
-function seriesFor(rows,i){
+/* extract series for channel index i => [{t,v}] using numeric samples.
+   A one-minute summary row (hdr ends in "records") also carries the
+   minute's min and max: kept as mn/mx so spikes inside a minute still
+   show (band behind the line) and the Min/Max stats stay exact. */
+function seriesFor(rows,i,hdr){
   const out=[];
+  const sum=hdr&&hdr[hdr.length-1]==="records";
+  const nch=sum?Math.round((hdr.length-2)/5):0, mb=1+2*nch+3*i;
   rows.forEach(c=>{
     const st=c[2+2*i];
     if(isNum(st)){
       const v=parseFloat(c[1+2*i]);
-      if(!isNaN(v))out.push({t:c[0].slice(11,16),full:c[0].slice(11,19),v});
+      if(!isNaN(v)){const p={t:c[0].slice(11,16),full:c[0].slice(11,19),v};
+        if(sum){const a=parseFloat(c[mb]),b=parseFloat(c[mb+1]);
+          if(!isNaN(a)&&!isNaN(b)){p.mn=a;p.mx=b;}}
+        out.push(p);}
     }
   });
   return out;
@@ -881,19 +903,21 @@ async function loadTrend(force){
     TP=[];drawTrendEmpty("No stored samples for "+day+".");
     $("trend-stats").textContent="";return;
   }
-  TP=seriesFor(c.rows,i);
+  TP=seriesFor(c.rows,i,c.hdr);
   tpu=(LIVE&&LIVE.ch[i])?LIVE.ch[i].unit:"";
   tpDec=(LIVE&&LIVE.ch[i])?LIVE.ch[i].dec:1;
   tpTag=(c.hdr&&c.hdr[1+2*i])?c.hdr[1+2*i]:(LIVE&&LIVE.ch[i]?LIVE.ch[i].tag:"");
   if(!TP.length){drawTrendEmpty("No valid samples for this channel on "+day+".");
     $("trend-stats").textContent="";return;}
   const tpv=TP.map(p=>p.v);let lo=arrMin(tpv),hi=arrMax(tpv);
+  if(TP[0].mn!==undefined){lo=arrMin(TP.map(p=>p.mn!==undefined?p.mn:p.v));
+    hi=arrMax(TP.map(p=>p.mx!==undefined?p.mx:p.v));}
   if(hi-lo<1e-6){lo-=1;hi+=1;}
   const pad=(hi-lo)*0.08;tpl=lo-pad;tph=hi+pad;
   const avg=TP.reduce((a,p)=>a+p.v,0)/TP.length;
   $("trend-stats").innerHTML=
     `<span>CH${i+1} <b>${tpTag}</b></span>`+
-    `<span>Samples <b>${TP.length}</b></span>`+
+    `<span>${c.src?"Minutes (1-min avg)":"Samples"} <b>${TP.length}</b></span>`+
     `<span>Min <b>${fx(lo,tpDec)}</b></span>`+
     `<span>Max <b>${fx(hi,tpDec)}</b></span>`+
     `<span>Avg <b>${fx(avg,tpDec)}</b> ${tpu}</span>`;
@@ -931,6 +955,16 @@ function drawTrend(hov){
   x.textAlign="center";
   for(let k=0;k<=5;k++){const idx=Math.round((n-1)*k/5);
     if(TP[idx])x.fillText(TP[idx].t,L+pw*k/5,H-12);}
+  if(TP[0].mn!==undefined){        /* min..max of each minute, faint band */
+    const cols=Math.max(50,Math.round(pw)),bl=new Array(cols).fill(Infinity),bh=new Array(cols).fill(-Infinity);
+    TP.forEach((p,k)=>{const cx=Math.min(cols-1,Math.floor(k*cols/Math.max(1,n)));
+      const a=p.mn!==undefined?p.mn:p.v,b=p.mx!==undefined?p.mx:p.v;
+      if(a<bl[cx])bl[cx]=a;if(b>bh[cx])bh[cx]=b;});
+    x.fillStyle="rgba(79,195,247,.22)";
+    for(let k=0;k<cols;k++){if(bh[k]<bl[k])continue;
+      const y1=T+ph*(1-(bh[k]-tpl)/(tph-tpl)),y2=T+ph*(1-(bl[k]-tpl)/(tph-tpl));
+      x.fillRect(L+pw*k/cols,y1,Math.max(1,pw/cols),Math.max(1,y2-y1));}
+  }
   x.strokeStyle="#4fc3f7";x.lineWidth=2;x.beginPath();
   /* plot index positions of the decimated points (keeps x = sample order) */
   const idx=TP.map((p,k)=>k);
@@ -954,7 +988,9 @@ function drawTrendHover(x,W,H,hov){
     x.fillStyle="#0d1b2a";x.beginPath();x.arc(px,py,5,0,7);x.fill();
     x.strokeStyle="#4fc3f7";x.lineWidth=2;x.beginPath();x.arc(px,py,5,0,7);x.stroke();
     const tip=$("tip");tip.style.display="block";
-    tip.textContent=`${TP[hov].full||TP[hov].t}   ${fx(TP[hov].v,tpDec)} ${tpu}`;
+    const hp=TP[hov];
+    tip.textContent=`${hp.full||hp.t}   ${fx(hp.v,tpDec)} ${tpu}`+
+      (hp.mn!==undefined&&hp.mx!==hp.mn?`  (min ${fx(hp.mn,tpDec)}, max ${fx(hp.mx,tpDec)})`:"");
     const bw=tip.offsetWidth;
     tip.style.left=Math.min(Math.max(px-bw/2,4),W-bw-4)+"px";
     tip.style.top=(py<70?py+16:py-40)+"px";
@@ -1574,7 +1610,7 @@ function renderCfg(){
       rInput("ADC count at range high","Card count that reads as Range high (linear only)","f_cnthi",c.cnthi,"number")+
       rSelect("Decimal places","Digits shown after the decimal point (linear inputs only; RTD/TC stay at 1)","f_dec",c.dec,[[0,"0"],[1,"1"],[2,"2"],[3,"3"],[4,"4"]]);
   }else if(cfgGroup=="logging"){
-    inner=rSelect("Store interval","How often a sample is written to storage","f_si",CFG.log.store_interval,[[60,"1 minute"],[300,"5 minutes"],[600,"10 minutes"],[900,"15 minutes"],[1800,"30 minutes"],[3600,"1 hour"]])+
+    inner=rSelect("Store interval","How often a sample is written to storage","f_si",CFG.log.store_interval,[[1,"1 second"],[2,"2 seconds"],[5,"5 seconds"],[10,"10 seconds"],[30,"30 seconds"],[60,"1 minute"],[300,"5 minutes"],[600,"10 minutes"],[900,"15 minutes"],[1800,"30 minutes"],[3600,"1 hour"]])+
       rSelect("Keep data","How long recorded history is retained","f_ret",CFG.log.retention_days,[[90,"90 days"],[365,"1 year"],[730,"2 years"],[1825,"5 years"],[3650,"10 years"],[0,"Until disk full"]]);
   }else if(cfgGroup=="factory"){
     const src=rSelect("Data source","Demo data, or live measurement cards","f_src",CFG.comm.source,[[0,"Demo mode"],[1,"Input cards (Card link)"]])+
@@ -1820,112 +1856,99 @@ function renderDataPage(){
 }
 function dataGo(p){dataPage=p;renderDataPage();
   $("dl-body").scrollIntoView({block:"nearest"});}
-// concatenate every process CSV in the range into one file (single header)
-async function downloadRangeCSV(){
-  const days=daysInRange();
-  if(!days.length){alert("No data in the selected range.");return;}
-  const btn=$("dl-proc"), label=btn.textContent;
-  btn.textContent="Preparing…"; btn.disabled=true;
-  let out="", header=null, n=0;
-  for(const d of days){
-    try{
-      const r=await fetch(`/logs/${d}.csv`); if(!r.ok)continue;
-      const txt=(await r.text()).trim(); if(!txt)continue;
-      const lines=txt.split("\n"); const hd=lines.shift();
-      if(header===null){header=hd; out=hd+"\n";}
-      if(lines.length){out+=lines.join("\n")+"\n";}
-      n++;
-    }catch(e){}
-  }
-  btn.textContent=label; btn.disabled=false;
-  if(!n){alert("No process-data files found in the selected range.");return;}
-  const from=$("dl-from").value, to=$("dl-to").value;
+/* the range on the Data page, checked: at most 31 days per export */
+const MAX_EXPORT_DAYS=31;
+function exportRange(){
+  const from=$("dl-from").value,to=$("dl-to").value;
+  if(!from||!to){alert("Choose the From and To dates.");return null;}
+  if(to<from){alert("'To' is before 'From'.");return null;}
+  const n=Math.round((Date.parse(to)-Date.parse(from))/864e5)+1;
+  if(n>MAX_EXPORT_DAYS){alert(`The range is ${n} days. Up to ${MAX_EXPORT_DAYS} days can be `+
+    `exported at a time - please choose a shorter range.`);return null;}
+  return {from,to};
+}
+/* the recorder streams the range as one CSV straight from its day files:
+   the browser saves it as it arrives, nothing is built in page memory */
+function downloadRangeCSV(){
+  const R=exportRange();if(!R)return;
+  if(!daysInRange().length){alert("No data in the selected range.");return;}
+  const res=$("dl-res").value==="min"?"min":"all";
   const a=document.createElement("a");
-  a.href=URL.createObjectURL(new Blob([out],{type:"text/csv"}));
-  a.download=(from===to)?`process_${from}.csv`:`process_${from}_to_${to}.csv`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  a.href=`/api/export.csv?from=${R.from}&to=${R.to}&res=${res}`;
+  a.download=`process_${res==="min"?"1min_":""}${R.from}_to_${R.to}.csv`;
+  document.body.appendChild(a);a.click();a.remove();
 }
 // build a printable report of the range and hand it to the browser's
-// "Save as PDF" (no external libraries; works offline on the Pi).
+// "Save as PDF" (no external libraries; works offline on the Pi). The
+// recorder reduces the data first (/api/report): statistics over every
+// record, a min/max trend and at most 1,500 reading rows - the same data
+// as the touch-screen PDF - so a month of 1 s data stays quick.
 function pesc(s){return String(s).replace(/[&<>]/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[m]));}
+function ivText(s){return s<60?s+" s":s<3600?(s/60)+" min":s<86400?(s/3600)+" h":(s/86400)+" day";}
 async function downloadPDF(){
-  const days=daysInRange();
-  if(!days.length){alert("No data in the selected range.");return;}
+  const RG=exportRange();if(!RG)return;
+  if(!daysInRange().length){alert("No data in the selected range.");return;}
   const btn=$("dl-pdf"),label=btn.textContent;btn.textContent="Preparing…";btn.disabled=true;
-  let header=null; const byDay={}; const rows=[];
-  for(const d of days){
-    try{const r=await fetch(`/logs/${d}.csv`);if(!r.ok)continue;
-      const txt=(await r.text()).trim();if(!txt)continue;
-      const lines=txt.split("\n");const hd=lines.shift();
-      if(header===null)header=hd.split(",");
-      const dr=[];lines.forEach(l=>{if(l){const c=l.split(",");dr.push(c);rows.push(c);}});
-      if(dr.length)byDay[d]=dr;
-    }catch(e){}
-  }
+  let R=null,err="";
+  try{const r=await fetch(`/api/report?from=${RG.from}&to=${RG.to}`);
+    if(r.ok)R=await r.json();else err=await r.text();}
+  catch(e){err="The recorder did not answer.";}
   btn.textContent=label;btn.disabled=false;
-  if(!rows.length){alert("No process data in the selected range.");return;}
-  const nc=(LIVE&&LIVE.ch)?LIVE.ch.length:Math.floor(((header?header.length:1)-1)/2);
-  const tag=i=>pesc((LIVE&&LIVE.ch[i])?LIVE.ch[i].tag:((header&&header[1+2*i])||("CH"+(i+1))));
-  const unit=i=>pesc((LIVE&&LIVE.ch[i])?LIVE.ch[i].unit:"");
-  // per-channel summary
-  const st=[];
-  for(let i=0;i<nc;i++){let mn=Infinity,mx=-Infinity,sum=0,n=0;
-    rows.forEach(c=>{if(isNum(c[2+2*i])){const v=parseFloat(c[1+2*i]);
-      if(!isNaN(v)){if(v<mn)mn=v;if(v>mx)mx=v;sum+=v;n++;}}});
-    st.push(n?{mn,mx,avg:sum/n,n}:null);}
-  // format a channel value with that channel's configured decimals, like
-  // the live views - the report must match the on-screen/web precision
-  const dcOf=i=>(LIVE&&LIVE.ch&&LIVE.ch[i]&&LIVE.ch[i].dec!=null)?LIVE.ch[i].dec:1;
-  const rng=i=>{let lo,hi;if(LIVE&&LIVE.ch[i]&&LIVE.ch[i].rhi>LIVE.ch[i].rlo){lo=LIVE.ch[i].rlo;hi=LIVE.ch[i].rhi;}
-    else{lo=Infinity;hi=-Infinity;rows.forEach(c=>{if(isNum(c[2+2*i])){const v=parseFloat(c[1+2*i]);
-      if(v<lo)lo=v;if(v>hi)hi=v;}});if(!(hi>lo)){lo=0;hi=1;}}return[lo,hi];};
-  // ---- trend chart (normalized %) rendered to a PNG ----
+  if(!R){alert("Report failed: "+(err||"unknown error"));return;}
+  if(!R.records){alert("No process data in the selected range.");return;}
+  const nc=R.nch, rows=R.rows;
+  const tag=i=>pesc(R.ch[i].tag||("CH"+(i+1)));
+  const unit=i=>pesc(R.ch[i].unit||"");
+  const dcOf=i=>R.ch[i].dec!=null?R.ch[i].dec:1;
+  const rng=i=>{const c=R.ch[i];return(c.hi>c.lo)?[c.lo,c.hi]:[0,1];};
+  const rdg=R.aggregated?`${ivText(R.interval)} averages`:"every record";
+  const t0=Date.parse(RG.from+"T00:00:00"),t1=Date.parse(RG.to+"T23:59:59");
+  // ---- trend chart (normalized %): min/max envelope per column ----
   function trendPNG(){
     const W=1600,H=470,cv=document.createElement("canvas");cv.width=W;cv.height=H;
     const x=cv.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,W,H);
-    const L=56,R=18,T=16,B=48,pw=W-L-R,ph=H-T-B,N=rows.length;
+    const L=56,Rt=18,T=16,B=48,pw=W-L-Rt,ph=H-T-B,C=R.cols;
     x.strokeStyle="#ddd";x.fillStyle="#666";x.font="13px Arial";x.textAlign="right";x.textBaseline="middle";
-    for(let k=0;k<=5;k++){const y=T+ph*k/5;x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();
+    for(let k=0;k<=5;k++){const y=T+ph*k/5;x.beginPath();x.moveTo(L,y);x.lineTo(W-Rt,y);x.stroke();
       x.fillText((100-20*k)+"%",L-6,y);}
-    const stp=Math.max(1,Math.ceil(N/1400));
-    for(let i=0;i<nc;i++){const rr=rng(i),lo=rr[0],hi=rr[1];x.strokeStyle=POLC[i%POLC.length];
-      x.lineWidth=1.6;x.beginPath();let started=0;
-      for(let k=0;k<N;k+=stp){const c=rows[k];if(!isNum(c[2+2*i]))continue;
-        let f=(parseFloat(c[1+2*i])-lo)/(hi-lo);f=f<0?0:f>1?1:f;
-        const px=L+pw*k/Math.max(1,N-1),py=T+ph*(1-f);
-        started?x.lineTo(px,py):x.moveTo(px,py);started=1;}
+    for(let i=0;i<nc;i++){const rr=rng(i),lo=rr[0],hi=rr[1],mn=R.ch[i].cmn,mx=R.ch[i].cmx;
+      x.strokeStyle=POLC[i%POLC.length];x.lineWidth=1.4;x.beginPath();let started=0;
+      const fy=v=>{let f=(v-lo)/(hi-lo);f=f<0?0:f>1?1:f;return T+ph*(1-f);};
+      for(let k=0;k<C;k++){if(mn[k]==null){started=0;continue;}
+        const px=L+pw*(k+0.5)/C;
+        started?x.lineTo(px,fy(mn[k])):x.moveTo(px,fy(mn[k]));started=1;
+        if(mx[k]!==mn[k])x.lineTo(px,fy(mx[k]));}
       x.stroke();}
     x.strokeStyle="#999";x.lineWidth=1;x.strokeRect(L,T,pw,ph);
     x.fillStyle="#666";x.textAlign="center";x.textBaseline="top";
-    for(let k=0;k<=6;k++){const idx=Math.round((N-1)*k/6),c=rows[idx];
-      if(c)x.fillText((c[0]||"").replace("T"," ").slice(5,16),L+pw*k/6,H-B+8);}
+    const p2=v=>String(v).padStart(2,"0");
+    for(let k=0;k<=6;k++){const d=new Date(t0+(t1-t0)*k/6);
+      x.fillText(`${p2(d.getMonth()+1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`,L+pw*k/6,H-B+8);}
     return cv.toDataURL("image/png");
   }
   const chartURL=trendPNG();
   const legend=Array.from({length:nc},(_,i)=>
     `<span class="lg"><i style="background:${POLC[i%POLC.length]}"></i>CH${i+1} ${tag(i)}</span>`).join("");
-  // ---- summary rows ----
+  // ---- summary rows (every stored record) ----
   let sumRows="";
-  for(let i=0;i<nc;i++){const s=st[i];
+  for(let i=0;i<nc;i++){const c=R.ch[i];
     sumRows+=`<tr><td class="l">CH${i+1}</td><td class="l">${tag(i)}</td><td>${unit(i)}</td>`+
-      (s?`<td>${fx(s.mn,dcOf(i))}</td><td>${fx(s.mx,dcOf(i))}</td><td>${fx(s.avg,dcOf(i))}</td><td>${s.n}</td>`
+      (c.n?`<td>${fx(c.mn,dcOf(i))}</td><td>${fx(c.mx,dcOf(i))}</td><td>${fx(c.avg,dcOf(i))}</td><td>${c.n}</td>`
         :`<td colspan="4">no valid samples</td>`)+`</tr>`;}
   // ---- one section (=one page) per day ----
-  const PERDAY=1600;let detail="";
+  const byDay={};rows.forEach(w=>{const d=w[0].slice(0,10);(byDay[d]=byDay[d]||[]).push(w);});
+  let detail="";
   Object.keys(byDay).sort().forEach(d=>{
-    const dr=byDay[d],stpd=Math.max(1,Math.ceil(dr.length/PERDAY));
-    const rr=stpd>1?dr.filter((_,k)=>k%stpd===0):dr;
+    const dr=byDay[d];let recs=0;dr.forEach(w=>recs+=w[1]);
     let head=`<tr><th class="l">Time</th>`;
     for(let i=0;i<nc;i++)head+=`<th>CH${i+1}${unit(i)?` <span class="u">${unit(i)}</span>`:""}</th>`;
     head+=`</tr>`;
     let body="";
-    rr.forEach(c=>{let row=`<tr><td class="l">${pesc((c[0]||"").slice(11,19)||c[0]||"")}</td>`;
-      for(let i=0;i<nc;i++){const stt=c[2+2*i];
-        row+=isNum(stt)?`<td>${fx(parseFloat(c[1+2*i]),dcOf(i))}</td>`:`<td class="f">${pesc(stt||"-")}</td>`;}
+    dr.forEach(w=>{let row=`<tr><td class="l">${pesc(w[0].slice(11,19))}</td>`;
+      for(let i=0;i<nc;i++){const v=w[2+i];
+        row+=(typeof v==="number")?`<td>${fx(v,dcOf(i))}</td>`:`<td class="f">${pesc(v||"-")}</td>`;}
       body+=row+"</tr>";});
-    detail+=`<section class="day"><h2>${d} <span class="sub">&mdash; ${dr.length} records`+
-      `${stpd>1?`, every ${stpd}`:""}</span></h2>`+
+    detail+=`<section class="day"><h2>${d} <span class="sub">&mdash; ${recs} records, ${rdg}</span></h2>`+
       `<table><thead>${head}</thead><tbody>${body}</tbody></table></section>`;
   });
   const from=$("dl-from").value,to=$("dl-to").value;
@@ -1988,8 +2011,9 @@ async function downloadPDF(){
     `<td class="k">Instrument</td><td>JETPACE PR-40 Paperless Recorder</td></tr>`+
     `<tr><td class="k">Report period</td><td>${from} to ${to}</td>`+
     `<td class="k">Firmware</td><td>${LIVE?"v"+pesc(LIVE.fw||""):"&mdash;"}</td></tr>`+
-    `<tr><td class="k">Days / Records</td><td>${days.length} / ${rows.length}</td>`+
-    `<td class="k">Channels</td><td>${LIVE&&LIVE.ch?LIVE.ch.length:"&mdash;"}</td></tr>`+
+    `<tr><td class="k">Days / Records</td><td>${R.days} / ${R.records}</td>`+
+    `<td class="k">Channels</td><td>${nc}</td></tr>`+
+    `<tr><td class="k">Readings</td><td colspan="3">${rdg}${R.aggregated?" &mdash; summary and trend cover every stored record":""}</td></tr>`+
     `<tr><td class="k">Generated on</td><td>${pesc(gen)}${tz?" ("+pesc(tz)+")":""}</td>`+
     `<td class="k">Generated by</td><td>Web dashboard export</td></tr>`+
     `</tbody></table>`+

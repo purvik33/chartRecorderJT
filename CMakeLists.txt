@@ -47,6 +47,8 @@ add_executable(recorder_ui
     src/webserver.c
     src/email.c
     src/export.c
+    src/daydata.c
+    src/report.c
     src/pdf.c
     src/crypto.c
     src/events.c

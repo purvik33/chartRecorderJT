@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 typedef struct {
     float  w, h;
@@ -241,6 +244,11 @@ int pdf_save(pdf_t *p, const char *path)
             nobj + 1, xref);
 
     free(off);
-    fclose(f);
-    return 0;
+    /* the report only counts as saved once it is on the medium */
+    int bad = fflush(f) != 0 || ferror(f);
+#ifndef _WIN32
+    if (!bad && fsync(fileno(f)) != 0) bad = 1;
+#endif
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
 }

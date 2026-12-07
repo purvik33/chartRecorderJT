@@ -37,7 +37,7 @@ static void set_defaults(void)
     g_cfg.word_order     = 0;
     g_cfg.fmt            = FMT_I16_10;
     g_cfg.poll_ms        = 200;
-    g_cfg.store_interval = 5;
+    g_cfg.store_interval = 60;
     g_cfg.retention_days = 1825;   /* keep 5 years by default */
     strcpy(g_cfg.brand, "JETPACE");
     strcpy(g_cfg.model, "PR-40 Recorder");
@@ -225,8 +225,9 @@ void config_load(void)
     if (!g_cfg.update_repo[0])
         strcpy(g_cfg.update_repo, "purvik33/chartRecorderJT");
 
-    /* minimum store interval is 1 minute (older configs may be lower) */
-    if (g_cfg.store_interval < 60) g_cfg.store_interval = 60;
+    /* store interval 1 s .. 1 h */
+    if (g_cfg.store_interval < 1)    g_cfg.store_interval = 60;
+    if (g_cfg.store_interval > 3600) g_cfg.store_interval = 3600;
 
     /* slot 1 is the permanent super admin - enforce it even if the
      * file was edited by hand or written by an older version (the old
