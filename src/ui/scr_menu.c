@@ -44,7 +44,7 @@ static int main_map[M_COUNT];   /* visible row -> section id */
 /* D_OFFSET stays last: it is left off the list while 21 CFR mode is on */
 typedef enum { D_THEME = 0, D_COLORS, D_TREND, D_OFFSET, D_COUNT } disp_sec_t;
 static const char *disp_names[D_COUNT] =
-    { "Theme", "Channel colours", "Trend style", "Offset clear" };
+    { "Theme", "Channel colours", "Trend style", "K Factor clear" };
 static const char *disp_icons[D_COUNT] =
     { LV_SYMBOL_IMAGE, LV_SYMBOL_TINT, LV_SYMBOL_LIST, LV_SYMBOL_REFRESH };
 
@@ -660,7 +660,7 @@ static void ch_save_cb(lv_event_t *e)
     config_save();
     save_set_dirty(0);
     if (ofs_new != ofs_old)
-        event_log("OFFSET", "CH%d offset %+g -> %+g", ch + 1,
+        event_log("KFACTOR", "CH%d K Factor %+g -> %+g", ch + 1,
                   (double)ofs_old, (double)ofs_new);
 
     if (!type_known) {
@@ -865,7 +865,7 @@ static void build_channel_form(void)
     ta_hi   = form_ta(form_row("Range high"), NULL);
     ta_ahi  = form_ta(form_row("Alarm high"), NULL);
     ta_alo  = form_ta(form_row("Alarm low"), NULL);
-    ta_offset = form_ta(form_row("Offset (+/-)"), NULL);
+    ta_offset = form_ta(form_row("K Factor (+/-)"), NULL);
     ta_numeric(ta_lo);
     ta_numeric(ta_hi);
     ta_numeric(ta_ahi);
@@ -3532,9 +3532,11 @@ static void fill_events(void)
         char line[240];
         while (fgets(line, sizeof(line), f)) {
             if (!strncmp(line, "timestamp", 9)) continue;
-            /* OFFSET entries stay in the file; listed only when shown */
+            /* K Factor entries (KFACTOR; OFFSET in older files) stay in the
+             * file; listed only when shown */
             const char *c1 = strchr(line, ',');
-            if (!show_ofs && c1 && !strncmp(c1 + 1, "OFFSET,", 7)) continue;
+            if (!show_ofs && c1 && (!strncmp(c1 + 1, "KFACTOR,", 8) ||
+                                    !strncmp(c1 + 1, "OFFSET,", 7))) continue;
             line[strcspn(line, "\r\n")] = 0;
             snprintf(ring[headi], sizeof(ring[0]), "%s", line);
             headi = (headi + 1) % EV_MAX;
@@ -4485,11 +4487,11 @@ static void ofs_refresh(void)
     data_unlock();
     int n = ofs_list(cur, list, sizeof(list));
     if (n)
-        lv_label_set_text_fmt(lbl_ofs_now, "Offsets in use: %d channel%s"
+        lv_label_set_text_fmt(lbl_ofs_now, "K Factors in use: %d channel%s"
                               "  (%s)", n, n == 1 ? "" : "s", list);
     else
-        lv_label_set_text(lbl_ofs_now, "Offsets in use: none - every"
-                                       " channel's offset is 0");
+        lv_label_set_text(lbl_ofs_now, "K Factors in use: none - every"
+                                       " channel's K Factor is 0");
 
     if (offsets_backup_load(old, CH_TOTAL, &when) == 0) {
         struct tm tm = loc_tm(when);
@@ -4527,12 +4529,12 @@ static void ofs_clear_cb(lv_event_t *e)
     if (n == 0) {
         /* nothing to clear - and the saved set must not be overwritten
          * with zeros by a second press */
-        ofs_result("All offsets are already 0 - nothing changed.", 1);
+        ofs_result("All K Factors are already 0 - nothing changed.", 1);
         ofs_refresh();
         return;
     }
     if (offsets_backup_save(cur, CH_TOTAL, time(NULL)) != 0) {
-        ofs_result("NOT cleared: the current offsets could not be saved"
+        ofs_result("NOT cleared: the current K Factors could not be saved"
                    " for restore (storage fault).", 0);
         return;
     }
@@ -4540,11 +4542,11 @@ static void ofs_clear_cb(lv_event_t *e)
     for (int i = 0; i < CH_TOTAL; i++) g_ch[i].offset = 0.0f;
     data_unlock();
     int rc = config_save();
-    event_log("OFFSET", "All channel offsets cleared to 0 (%d changed: %s)",
+    event_log("KFACTOR", "All channel K Factors cleared to 0 (%d changed: %s)",
               n, list);
-    ofs_result(rc == 0 ? "All offsets cleared to 0. Restore last offsets"
+    ofs_result(rc == 0 ? "All K Factors cleared to 0. Restore last K Factors"
                          " brings them back."
-                       : "Offsets cleared, but the settings file could not"
+                       : "K Factors cleared, but the settings file could not"
                          " be written (storage fault).", rc == 0);
     ofs_refresh();
 }
@@ -4557,7 +4559,7 @@ static void ofs_restore_cb(lv_event_t *e)
     float old[CH_TOTAL];
     time_t when;
     if (offsets_backup_load(old, CH_TOTAL, &when) != 0) {
-        ofs_result("No saved offset set to restore.", 0);
+        ofs_result("No saved K Factor set to restore.", 0);
         return;
     }
     char list[160];
@@ -4567,12 +4569,12 @@ static void ofs_restore_cb(lv_event_t *e)
     data_unlock();
     int rc = config_save();
     struct tm tm = loc_tm(when);
-    event_log("OFFSET", "Channel offsets restored from %02d-%02d-%02d"
+    event_log("KFACTOR", "Channel K Factors restored from %02d-%02d-%02d"
               " %02d:%02d (%d set: %s)", tm.tm_mday, tm.tm_mon + 1,
               (tm.tm_year + 1900) % 100, tm.tm_hour, tm.tm_min, n,
               n ? list : "-");
-    ofs_result(rc == 0 ? "Last offsets restored."
-                       : "Offsets restored, but the settings file could not"
+    ofs_result(rc == 0 ? "Last K Factors restored."
+                       : "K Factors restored, but the settings file could not"
                          " be written (storage fault).", rc == 0);
     ofs_refresh();
 }
@@ -4585,10 +4587,10 @@ static void ofs_apply_show(int show)
     if (cfr_on() || show == g_cfg.ofs_ev_show) return;
     g_cfg.ofs_ev_show = show;
     config_save();
-    event_log("CONFIG", "Offset events %s the event view (still recorded"
+    event_log("CONFIG", "K Factor events %s the event view (still recorded"
               " in the event file)", show ? "shown in" : "hidden from");
-    ofs_result(show ? "Offset events are listed in the event view again."
-                    : "Offset events hidden from the event view. They are"
+    ofs_result(show ? "K Factor events are listed in the event view again."
+                    : "K Factor events hidden from the event view. They are"
                       " still recorded and included in event exports.", 1);
 }
 
@@ -4631,24 +4633,24 @@ static lv_obj_t *ofs_lbl(lv_color_t col)
 static void build_offset_form(void)
 {
     lbl_ofs_now = ofs_lbl(COL_TEXT);
-    ofs_btn(LV_SYMBOL_TRASH "  Clear all offsets", ofs_clear_cb, COL_ALARM,
+    ofs_btn(LV_SYMBOL_TRASH "  Clear all K Factors", ofs_clear_cb, COL_ALARM,
             lv_color_hex(0xFFFFFF));
     lbl_ofs_saved = ofs_lbl(COL_MUTED);
-    btn_ofs_restore = ofs_btn(LV_SYMBOL_REFRESH "  Restore last offsets",
+    btn_ofs_restore = ofs_btn(LV_SYMBOL_REFRESH "  Restore last K Factors",
                               ofs_restore_cb, COL_PANEL, COL_TEXT);
     lbl_ofs_res = ofs_lbl(COL_MUTED);
 
-    lv_obj_t *dd_show = form_dd(form_row("Show offset events"), "Yes\nNo",
+    lv_obj_t *dd_show = form_dd(form_row("Show K Factor events"), "Yes\nNo",
                                 g_cfg.ofs_ev_show ? 0 : 1);
     lv_obj_set_width(dd_show, 140);
     lv_obj_add_event_cb(dd_show, ofs_show_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     lv_obj_t *note = lv_label_create(panel);
     lv_label_set_text(note,
-        "Clear sets the offset of all 40 channels to 0 in one press; the"
-        " offsets in use are saved first. Restore puts the last saved set"
-        " back. Offset changes are always recorded in the event file;"
-        " Show offset events = No only leaves them out of the event list.");
+        "Clear sets the K Factor of all 40 channels to 0 in one press; the"
+        " K Factors in use are saved first. Restore puts the last saved set"
+        " back. K Factor changes are always recorded in the event file;"
+        " Show K Factor events = No only leaves them out of the event list.");
     lv_obj_set_style_text_color(note, COL_MUTED, 0);
     lv_obj_set_style_text_font(note, &font_units_12, 0);
     lv_obj_set_width(note, LV_PCT(100));

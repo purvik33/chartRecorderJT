@@ -1251,7 +1251,7 @@ async function loadAlarms(){
       const p=l.split(",");
       const cat=(p[1]||"").trim();
       if(/^COMM$/i.test(cat))continue;   // internal link diagnostics -> Settings, not the audit view
-      if(/^OFFSET$/i.test(cat)&&LIVE&&LIVE.ofs_ev===0)continue;   // kept in the file + downloads; listed only when "Show offset events" = Yes
+      if(/^(KFACTOR|OFFSET)$/i.test(cat)&&LIVE&&LIVE.ofs_ev===0)continue;   // kept in the file + downloads; listed only when "Show K Factor events" = Yes
       log.push({ts:p[0]||"",cat:cat,desc:p[2]||"",
                 user:(p[3]||"").trim(),src:"event"});
     }
@@ -1605,7 +1605,7 @@ function renderCfg(){
       rInput("Range high","Top of the measuring range","f_hi",fx(c.hi,chDec(c)),"decimal")+
       rInput("Alarm high","High alarm setpoint","f_almhi",fx(c.almhi,chDec(c)),"decimal")+
       rInput("Alarm low","Low alarm setpoint","f_almlo",fx(c.almlo,chDec(c)),"decimal")+
-      rInput("Offset","Added to the reading to trim it (e.g. +0.5 shows 49.5 as 50)","f_off",c.offset,"number")+
+      rInput("K Factor","Added to the reading to trim it (e.g. +0.5 shows 49.5 as 50)","f_off",c.offset,"number")+
       rSelect("Signal type","RTD / thermocouple values arrive calculated; linear inputs (mA, V, mV) arrive as raw counts and are scaled to the range","f_lin",c.lin,[[0,"Direct (RTD / thermocouple)"],[1,"Linear (scale ADC counts)"]])+
       rInput("ADC count at range low","Card count that reads as Range low (linear only)","f_cntlo",c.cntlo,"number")+
       rInput("ADC count at range high","Card count that reads as Range high (linear only)","f_cnthi",c.cnthi,"number")+

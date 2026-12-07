@@ -23,10 +23,12 @@ typedef struct {
  * Returns the count. */
 int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter);
 
-/* Offset changes are logged under category "OFFSET". They are ALWAYS in
+/* K Factor (the per-channel value added to the reading; called "offset"
+ * in the code and the settings file) changes are logged under category
+ * "KFACTOR" ("OFFSET" in files written before the rename). They are ALWAYS in
  * the event file and in exports; this only says whether the event views
- * (panel, web) list them: the "Show offset events" switch on
- * Display > Offset clear, forced on while 21 CFR mode is on. */
+ * (panel, web) list them: the "Show K Factor events" switch on
+ * Display > K Factor clear, forced on while 21 CFR mode is on. */
 int event_offset_shown(void);
 
 /* verify the SHA-256 hash chain of a day's audit trail (date = "YYYY-MM-DD").

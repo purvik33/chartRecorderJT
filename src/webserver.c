@@ -1433,7 +1433,7 @@ static void cfg_set(const char *k, const char *v)
             float ofs_new = c->offset;
             data_unlock();
             if (ofs_new != ofs_old)
-                event_log("OFFSET", "CH%d offset %+g -> %+g (web)", idx + 1,
+                event_log("KFACTOR", "CH%d K Factor %+g -> %+g (web)", idx + 1,
                           (double)ofs_old, (double)ofs_new);
         }
     }

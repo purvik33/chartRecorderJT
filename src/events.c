@@ -210,7 +210,8 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
                        ts, cat, desc, user, hash) < 4)
                 continue;
             if (filter == 1 && !strcmp(cat, "COMM")) continue;
-            if (filter == 1 && !show_ofs && !strcmp(cat, "OFFSET")) continue;
+            if (filter == 1 && !show_ofs &&
+                (!strcmp(cat, "KFACTOR") || !strcmp(cat, "OFFSET"))) continue;
             if (filter == 2 &&  strcmp(cat, "COMM")) continue;
 
             int y, mo, d, hh, mi, ss;

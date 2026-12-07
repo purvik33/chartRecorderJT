@@ -90,7 +90,7 @@ int main(void)
     f = fopen("logs/events-2026-12-04.csv", "w");
     fprintf(f, "timestamp,category,description,user,hash\n");
     fprintf(f, "2026-12-04 10:00:00,CONFIG,a,SYSTEM,%064d\n", 0);
-    fprintf(f, "2026-12-04 10:00:01,OFFSET,b,SYSTEM,%064d\n", 0);
+    fprintf(f, "2026-12-04 10:00:01,KFACTOR,b,SYSTEM,%064d\n", 0);
     fprintf(f, "2026-12-04 10:00:02,CONFIG,c,SYSTEM,%064d\n", 0);
     fclose(f);
     g_cfg.ofs_ev_show = 1;
