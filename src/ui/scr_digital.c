@@ -1,9 +1,26 @@
 /* scr_digital.c - home screen: 4x2 grid of channel value tiles.
- * Tapping a tile opens a popup with that channel's live mini-trend
- * (last 10 minutes from the 1 s RAM ring, refreshed every second). */
+ *
+ * Double tap a tile: that channel goes BIG and the other seven shrink and
+ * arrange themselves round it, the way a camera viewer shows one camera
+ * large with the rest beside and below it:
+ *
+ *     +-----------------------+-------+
+ *     |                       |  s0   |
+ *     |         BIG           +-------+
+ *     |      (3 x 3 cells)    |  s1   |
+ *     |                       +-------+
+ *     |                       |  s2   |
+ *     +-------+-------+-------+-------+
+ *     |  s3   |  s4   |  s5   |  s6   |
+ *     +-------+-------+-------+-------+
+ *
+ * Double tap a small tile: it becomes the big one. Double tap the big
+ * tile (or press its close button): back to the normal 4x2 screen.
+ * A single tap does nothing. */
 #include "ui.h"
 #include "data_model.h"
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 typedef struct {
@@ -14,231 +31,177 @@ typedef struct {
     lv_obj_t *lbl_unit;
     lv_obj_t *lbl_sp_l;    /* alarm setpoint L: bottom left  */
     lv_obj_t *lbl_sp_h;    /* alarm setpoint H: bottom right */
+    lv_obj_t *btn_back;    /* "back to all channels", big tile only */
 } tile_t;
 
 static tile_t tiles[CH_PER_GROUP];
 static bool built;
 
-/* ---- channel mini-trend popup ------------------------------------------ */
+/* ---- one channel enlarged ---------------------------------------------- */
 
-#define POP_PTS  300           /* 10 minutes, one point per 2 s */
-#define POP_SPAN 600
+enum { TM_NORMAL = 0, TM_BIG, TM_SMALL };
 
-static lv_obj_t *pop;          /* dimmed overlay (NULL = closed) */
-static lv_obj_t *pop_title, *pop_val, *pop_stats, *pop_ylo, *pop_yhi;
-static lv_obj_t *pop_chart;
-static lv_chart_series_t *pop_ser;
-static lv_timer_t *pop_timer;
-static int pop_ch = -1;        /* absolute channel index */
+#define TILE_W   188           /* normal 4x2 tile */
+#define TILE_H   178
+#define GRID_GAP 8
+#define DTAP_MS  500           /* two taps on one tile within this = double */
 
-static void pop_fill(void)
+/* position in the group (0..7) of the enlarged tile, -1 = normal screen.
+ * Kept while the operator looks at other screens or groups; not stored. */
+static int focus = -1;
+
+static int      tap_tile = -1; /* last tapped tile and when */
+static uint32_t tap_tick;
+
+static int tile_mode(int i)
 {
-    channel_t snap;
-    data_lock();
-    snap = g_ch[pop_ch];
-    data_unlock();
-
-    ui_lblf(pop_title, "CH%d  %s", pop_ch + 1, snap.tag);
-
-    if (snap.status == CH_OK || snap.status == CH_ALM_HI ||
-        snap.status == CH_ALM_LO)
-    {   char vb[16];
-        ui_lblf(pop_val, "%s %s",
-            disp_str(vb, sizeof vb, (double)snap.value, ch_dec(&snap)),
-            snap.unit);
-    }
-    else
-        ui_lbl(pop_val,
-            snap.status == CH_SKIP  ? "SKIP"  :
-            snap.status == CH_UNDER ? "UNDER" :
-            snap.status == CH_OVER  ? "OVER"  :
-            snap.status == CH_OPEN  ? "OPEN"  : "COMM");
-
-    /* last 10 minutes from the live ring, 2 s per chart point */
-    static float eng[POP_PTS];
-    static uint8_t have[POP_PTS];
-    time_t now = time(NULL);
-    float vmin = 0, vmax = 0, vsum = 0;
-    int vany = 0, vcnt = 0;
-
-    static float   lval[POP_SPAN];
-    static uint8_t lok[POP_SPAN];
-    data_live_copy(pop_ch, 1, now - POP_SPAN + 1, POP_SPAN, lval, lok);
-    for (int p = 0; p < POP_PTS; p++) {
-        float sum = 0;
-        int n = 0;
-        for (int k = 0; k < 2; k++) {
-            int i = p * 2 + k;
-            if (i < POP_SPAN && lok[i]) { sum += lval[i]; n++; }
-        }
-        have[p] = (uint8_t)(n > 0);
-        if (n > 0) {
-            eng[p] = sum / (float)n;
-            if (!vany) { vmin = vmax = eng[p]; vany = 1; }
-            if (eng[p] < vmin) vmin = eng[p];
-            if (eng[p] > vmax) vmax = eng[p];
-            vsum += eng[p];
-            vcnt++;
-        }
-    }
-
-    if (!vany) { vmin = 0; vmax = 100; }
-    float sp = vmax - vmin;
-    if (sp < 1e-6f) { vmin -= 1.0f; vmax += 1.0f; sp = 2.0f; }
-    float lo = vmin - sp * 0.10f, hi = vmax + sp * 0.10f;
-
-    ui_lblf(pop_yhi, "%g", (double)hi);
-    ui_lblf(pop_ylo, "%g", (double)lo);
-
-    for (int p = 0; p < POP_PTS; p++)
-        lv_chart_set_value_by_id(pop_chart, pop_ser, (uint32_t)p,
-            have[p] ? (int32_t)((eng[p] - lo) / (hi - lo) * 1000.0f)
-                    : LV_CHART_POINT_NONE);
-    lv_chart_refresh(pop_chart);
-
-    if (vcnt > 0) {
-        int dc = ch_dec(&snap);
-        char bmn[16], bmx[16], bav[16];
-        ui_lblf(pop_stats,
-            "Last 10 min      Min %s     Max %s     Avg %s  %s",
-            disp_str(bmn, sizeof bmn, (double)vmin, dc),
-            disp_str(bmx, sizeof bmx, (double)vmax, dc),
-            disp_str(bav, sizeof bav, (double)(vsum / (float)vcnt), dc), snap.unit);
-    }
-    else
-        ui_lbl(pop_stats, "Last 10 min - no data yet");
+    if (focus < 0) return TM_NORMAL;
+    return i == focus ? TM_BIG : TM_SMALL;
 }
 
-static void pop_tick(lv_timer_t *t)
+/* fonts, paddings and label places for one tile in the given mode */
+static void tile_style(tile_t *t, int mode)
 {
-    if (!pop || !lv_obj_is_valid(pop)) {
-        lv_timer_delete(t);
-        pop_timer = NULL;
-        pop = NULL;
+    const lv_font_t *f_small = mode == TM_BIG ? &font_units_16 : &font_units_12;
+
+    lv_obj_set_style_pad_all(t->tile, mode == TM_BIG ? 14 :
+                                      mode == TM_SMALL ? 6 : 10, 0);
+    lv_obj_set_style_text_font(t->lbl_tag, f_small, 0);
+    lv_obj_set_style_text_font(t->lbl_sensor, f_small, 0);
+    lv_obj_set_style_text_font(t->lbl_sp_l, f_small, 0);
+    lv_obj_set_style_text_font(t->lbl_sp_h, f_small, 0);
+    lv_obj_align(t->lbl_tag, LV_ALIGN_TOP_LEFT, 0, 0);
+    /* the big tile keeps its top right corner for the back button */
+    lv_obj_align(t->lbl_sensor, LV_ALIGN_TOP_RIGHT,
+                 mode == TM_BIG ? -56 : 0, mode == TM_BIG ? 6 : 0);
+
+    switch (mode) {
+    case TM_BIG:
+        lv_obj_set_style_text_font(t->lbl_value, &font_value_96, 0);
+        lv_obj_set_style_text_font(t->lbl_unit, &font_units_28, 0);
+        lv_obj_align(t->lbl_value, LV_ALIGN_CENTER, 0, -8);
+        break;
+    case TM_SMALL:
+        lv_obj_set_style_text_font(t->lbl_value, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_font(t->lbl_unit, &font_units_12, 0);
+        lv_obj_align(t->lbl_value, LV_ALIGN_CENTER, -8, 9);
+        break;
+    default:
+        lv_obj_set_style_text_font(t->lbl_value, &lv_font_montserrat_40, 0);
+        lv_obj_set_style_text_font(t->lbl_unit, &font_units_14, 0);
+        lv_obj_align(t->lbl_value, LV_ALIGN_CENTER, 0, -2);
+        break;
+    }
+
+    /* the small tiles have no room for the setpoints */
+    if (mode == TM_SMALL) {
+        lv_obj_add_flag(t->lbl_sp_l, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(t->lbl_sp_h, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(t->lbl_sp_l, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(t->lbl_sp_h, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (mode == TM_BIG) lv_obj_remove_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
+    else                lv_obj_add_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* place every tile for the current `focus` */
+static void layout_apply(void)
+{
+    if (!built || !lv_obj_is_valid(tiles[0].tile)) return;
+    lv_obj_t *parent = lv_obj_get_parent(tiles[0].tile);
+
+    if (focus < 0) {
+        /* normal screen: the parent's flex layout places the eight tiles */
+        for (int i = 0; i < CH_PER_GROUP; i++) {
+            lv_obj_remove_flag(tiles[i].tile, LV_OBJ_FLAG_IGNORE_LAYOUT);
+            lv_obj_set_size(tiles[i].tile, TILE_W, TILE_H);
+            tile_style(&tiles[i], TM_NORMAL);
+        }
         return;
     }
-    /* auto-close after 30 s without any touch, so a forgotten popup
-     * returns the panel to the overview on its own */
-    if (lv_display_get_inactive_time(NULL) > 30000) {
-        lv_timer_delete(t);
-        pop_timer = NULL;
-        lv_obj_delete(pop);
-        pop = NULL;
-        pop_ch = -1;
-        return;
+
+    /* one big + seven small on a 4 x 4 cell grid over the whole area */
+    lv_obj_update_layout(parent);
+    int W = lv_obj_get_content_width(parent);
+    int H = lv_obj_get_content_height(parent);
+    if (W < 400 || H < 200) { W = 788; H = 372; }    /* not laid out yet */
+    int cw = (W - 3 * GRID_GAP) / 4;
+    int ch = (H - 3 * GRID_GAP) / 4;
+
+    int k = 0;                 /* running number of the small tiles */
+    for (int i = 0; i < CH_PER_GROUP; i++) {
+        tile_t *t = &tiles[i];
+        lv_obj_add_flag(t->tile, LV_OBJ_FLAG_IGNORE_LAYOUT);
+        if (i == focus) {
+            lv_obj_set_size(t->tile, 3 * cw + 2 * GRID_GAP,
+                                     3 * ch + 2 * GRID_GAP);
+            lv_obj_set_pos(t->tile, 0, 0);
+            tile_style(t, TM_BIG);
+        } else {
+            int x, y;
+            if (k < 3) {                       /* right column, top down */
+                x = 3 * (cw + GRID_GAP);
+                y = k * (ch + GRID_GAP);
+            } else {                           /* bottom row, left to right */
+                x = (k - 3) * (cw + GRID_GAP);
+                y = 3 * (ch + GRID_GAP);
+            }
+            lv_obj_set_size(t->tile, cw, ch);
+            lv_obj_set_pos(t->tile, x, y);
+            tile_style(t, TM_SMALL);
+            k++;
+        }
     }
-    pop_fill();
 }
 
-static void pop_close_cb(lv_event_t *e)
+static void focus_set(int f)
 {
-    LV_UNUSED(e);
-    if (pop) {
-        /* delete the refresh timer too - otherwise it outlives the
-         * popup and, if reopened, a duplicate timer runs alongside it */
-        if (pop_timer) { lv_timer_delete(pop_timer); pop_timer = NULL; }
-        lv_obj_delete(pop);
-        pop = NULL;
-        pop_ch = -1;
-    }
+    if (f < -1 || f >= CH_PER_GROUP) f = -1;
+    if (f == focus) return;
+    focus = f;
+    layout_apply();
+    scr_digital_refresh();
 }
 
-static void pop_open(lv_obj_t *parent, int ch)
-{
-    pop_ch = ch;
-
-    pop = lv_obj_create(parent);
-    lv_obj_set_size(pop, LV_PCT(100), LV_PCT(100));
-    /* overlay, not a grid cell: opt out of the tiles' flex layout */
-    lv_obj_add_flag(pop, LV_OBJ_FLAG_IGNORE_LAYOUT);
-    lv_obj_set_pos(pop, 0, 0);
-    lv_obj_set_style_bg_color(pop, COL_BG, 0);
-    lv_obj_set_style_bg_opa(pop, LV_OPA_60, 0);
-    lv_obj_set_style_border_width(pop, 0, 0);
-    lv_obj_set_style_radius(pop, 0, 0);
-    lv_obj_set_style_pad_all(pop, 0, 0);
-    lv_obj_remove_flag(pop, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(pop, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(pop, pop_close_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *box = lv_obj_create(pop);
-    lv_obj_set_size(box, 660, 370);
-    lv_obj_center(box);
-    lv_obj_set_style_bg_color(box, COL_PANEL, 0);
-    lv_obj_set_style_border_color(box, ui_ch_color(ch), 0);
-    lv_obj_set_style_border_width(box, 2, 0);
-    lv_obj_set_style_radius(box, 10, 0);
-    lv_obj_set_style_pad_all(box, 14, 0);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-
-    pop_title = lv_label_create(box);
-    lv_obj_set_style_text_font(pop_title, &font_units_16, 0);
-    lv_obj_set_style_text_color(pop_title, ui_ch_color(ch), 0);
-    lv_obj_align(pop_title, LV_ALIGN_TOP_LEFT, 2, 0);
-
-    pop_val = lv_label_create(box);
-    lv_obj_set_style_text_font(pop_val, &font_units_28, 0);
-    lv_obj_set_style_text_color(pop_val, COL_TEXT, 0);
-    lv_obj_align(pop_val, LV_ALIGN_TOP_MID, 30, -4);
-
-    lv_obj_t *close = lv_button_create(box);
-    lv_obj_set_size(close, 44, 38);
-    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, -4);
-    lv_obj_set_style_bg_color(close, COL_BG, 0);
-    lv_obj_set_style_border_color(close, COL_BORDER, 0);
-    lv_obj_set_style_border_width(close, 1, 0);
-    lv_obj_set_style_shadow_width(close, 0, 0);
-    lv_obj_add_event_cb(close, pop_close_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *cl = lv_label_create(close);
-    ui_lbl(cl, LV_SYMBOL_CLOSE);
-    lv_obj_set_style_text_color(cl, COL_TEXT, 0);
-    lv_obj_center(cl);
-
-    pop_chart = lv_chart_create(box);
-    lv_obj_set_size(pop_chart, 574, 236);
-    lv_obj_align(pop_chart, LV_ALIGN_TOP_MID, 22, 44);
-    lv_chart_set_type(pop_chart, LV_CHART_TYPE_LINE);
-    lv_chart_set_point_count(pop_chart, POP_PTS);
-    lv_chart_set_range(pop_chart, LV_CHART_AXIS_PRIMARY_Y, 0, 1000);
-    lv_chart_set_div_line_count(pop_chart, 5, 7);
-    lv_obj_set_style_bg_color(pop_chart, COL_BG, 0);
-    lv_obj_set_style_border_color(pop_chart, COL_BORDER, 0);
-    lv_obj_set_style_border_width(pop_chart, 1, 0);
-    lv_obj_set_style_line_color(pop_chart, COL_BORDER, LV_PART_MAIN);
-    lv_obj_set_style_line_opa(pop_chart, 120, LV_PART_MAIN);
-    lv_obj_set_style_line_width(pop_chart, 2, LV_PART_ITEMS);
-    lv_obj_set_style_size(pop_chart, 0, 0, LV_PART_INDICATOR);
-    lv_obj_remove_flag(pop_chart, LV_OBJ_FLAG_CLICKABLE);
-
-    pop_ser = lv_chart_add_series(pop_chart, ui_ch_color(ch),
-                                  LV_CHART_AXIS_PRIMARY_Y);
-
-    pop_yhi = lv_label_create(box);
-    lv_obj_set_style_text_font(pop_yhi, &font_units_12, 0);
-    lv_obj_set_style_text_color(pop_yhi, COL_MUTED, 0);
-    lv_obj_align(pop_yhi, LV_ALIGN_TOP_LEFT, 0, 44);
-
-    pop_ylo = lv_label_create(box);
-    lv_obj_set_style_text_font(pop_ylo, &font_units_12, 0);
-    lv_obj_set_style_text_color(pop_ylo, COL_MUTED, 0);
-    lv_obj_align(pop_ylo, LV_ALIGN_LEFT_MID, 0, 118);
-
-    pop_stats = lv_label_create(box);
-    lv_obj_set_style_text_font(pop_stats, &font_units_14, 0);
-    lv_obj_set_style_text_color(pop_stats, COL_MUTED, 0);
-    lv_obj_align(pop_stats, LV_ALIGN_BOTTOM_MID, 0, 0);
-
-    pop_fill();
-    pop_timer = lv_timer_create(pop_tick, 1000, NULL);
-}
-
+/* two taps on the same tile within DTAP_MS: enlarge it, or - on the tile
+ * that is already big - go back to the normal screen */
 static void tile_cb(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if (pop) return;                    /* one popup at a time */
-    pop_open(lv_obj_get_parent(tiles[i].tile),
-             ui_group() * CH_PER_GROUP + i);
+    uint32_t now = lv_tick_get();
+    if (tap_tile == i && lv_tick_elaps(tap_tick) <= DTAP_MS) {
+        tap_tile = -1;                  /* a third tap starts a new pair */
+        focus_set(i == focus ? -1 : i);
+        return;
+    }
+    tap_tile = i;
+    tap_tick = now;
 }
+
+static void back_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    tap_tile = -1;
+    focus_set(-1);
+}
+
+#ifdef RECORDER_SIM
+/* scripted check: "dfocus N" enlarges tile N (0..7), "dfocus -1" = normal,
+ * "dtap N" = one tap on tile N, "ddtap N" = a double tap on it */
+void scr_digital_debug(const char *cmd)
+{
+    int n;
+    if (sscanf(cmd, "dfocus %d", &n) == 1) { focus_set(n); return; }
+    int twice = (sscanf(cmd, "ddtap %d", &n) == 1);   /* a double tap */
+    if ((twice || sscanf(cmd, "dtap %d", &n) == 1) &&
+        n >= 0 && n < CH_PER_GROUP && built &&
+        lv_obj_is_valid(tiles[n].tile)) {
+        lv_obj_send_event(tiles[n].tile, LV_EVENT_CLICKED, NULL);
+        if (twice) lv_obj_send_event(tiles[n].tile, LV_EVENT_CLICKED, NULL);
+    }
+}
+#endif
 
 void scr_digital_build(lv_obj_t *parent)
 {
@@ -253,14 +216,14 @@ void scr_digital_build(lv_obj_t *parent)
         tile_t *t = &tiles[i];
 
         t->tile = lv_obj_create(parent);
-        lv_obj_set_size(t->tile, 188, 178);
+        lv_obj_set_size(t->tile, TILE_W, TILE_H);
         lv_obj_set_style_bg_color(t->tile, COL_PANEL, 0);
         lv_obj_set_style_border_color(t->tile, COL_BORDER, 0);
         lv_obj_set_style_border_width(t->tile, 1, 0);
         lv_obj_set_style_radius(t->tile, 6, 0);
         lv_obj_set_style_pad_all(t->tile, 10, 0);
         lv_obj_remove_flag(t->tile, LV_OBJ_FLAG_SCROLLABLE);
-        /* tap a tile: popup with this channel's live mini-trend */
+        /* double tap: enlarge this channel / back to all channels */
         lv_obj_add_flag(t->tile, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(t->tile, tile_cb, LV_EVENT_CLICKED,
                             (void *)(intptr_t)i);
@@ -295,9 +258,40 @@ void scr_digital_build(lv_obj_t *parent)
         lv_obj_set_style_text_color(t->lbl_sp_h, COL_MUTED, 0);
         lv_obj_set_style_text_font(t->lbl_sp_h, &font_units_12, 0);
         lv_obj_align(t->lbl_sp_h, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+
+        /* back to all channels: shown on the enlarged tile only */
+        t->btn_back = lv_button_create(t->tile);
+        lv_obj_set_size(t->btn_back, 46, 38);
+        lv_obj_align(t->btn_back, LV_ALIGN_TOP_RIGHT, 0, 0);
+        lv_obj_set_style_bg_color(t->btn_back, COL_BG, 0);
+        lv_obj_set_style_bg_opa(t->btn_back, LV_OPA_70, 0);
+        lv_obj_set_style_border_color(t->btn_back, COL_BORDER, 0);
+        lv_obj_set_style_border_width(t->btn_back, 1, 0);
+        lv_obj_set_style_shadow_width(t->btn_back, 0, 0);
+        lv_obj_add_event_cb(t->btn_back, back_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *bl = lv_label_create(t->btn_back);
+        lv_label_set_text(bl, LV_SYMBOL_CLOSE);
+        lv_obj_set_style_text_color(bl, COL_TEXT, 0);
+        lv_obj_center(bl);
+        lv_obj_add_flag(t->btn_back, LV_OBJ_FLAG_HIDDEN);
     }
     built = true;
+    tap_tile = -1;
+    layout_apply();            /* a channel left enlarged stays enlarged */
     scr_digital_refresh();
+}
+
+/* the big value font has digits and capitals only and is wide: when the
+ * text would not fit the tile, fall back to the normal 40 px font */
+static void big_value_font(tile_t *t, const char *txt)
+{
+    const lv_font_t *f = &font_value_96;
+    lv_point_t sz;
+    lv_text_get_size(&sz, txt, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    if (sz.x > lv_obj_get_content_width(t->tile) - 8)
+        f = &lv_font_montserrat_40;
+    if (lv_obj_get_style_text_font(t->lbl_value, LV_PART_MAIN) != f)
+        lv_obj_set_style_text_font(t->lbl_value, f, 0);
 }
 
 void scr_digital_refresh(void)
@@ -352,6 +346,7 @@ void scr_digital_refresh(void)
             default:                                              break;
             }
             ui_lbl(t->lbl_value, vtxt);
+            if (tile_mode(i) == TM_BIG) big_value_font(t, vtxt);
             ui_bg_color(t->tile, COL_PANEL);
             ui_border_color(t->tile, COL_BORDER);
             ui_text_color(t->lbl_value, vcol);
@@ -365,6 +360,7 @@ void scr_digital_refresh(void)
         {   char vb[16];
             ui_lbl(t->lbl_value,
                 disp_str(vb, sizeof vb, (double)c->value, ch_dec(c)));
+            if (tile_mode(i) == TM_BIG) big_value_font(t, vb);
         }
 
         if (c->status == CH_ALM_HI || c->status == CH_ALM_LO) {
@@ -387,8 +383,13 @@ void scr_digital_refresh(void)
             ui_lbl(t->lbl_sensor, c->sensor);
             ui_text_color(t->lbl_sensor, COL_MUTED);
         }
-        /* unit below the value, right-aligned to it */
-        lv_obj_align_to(t->lbl_unit, t->lbl_value,
-                        LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 2);
+        /* unit below the value, right-aligned to it; a small tile has no
+         * room below, so there it follows the value on the same line */
+        if (tile_mode(i) == TM_SMALL)
+            lv_obj_align_to(t->lbl_unit, t->lbl_value,
+                            LV_ALIGN_OUT_RIGHT_BOTTOM, 4, -3);
+        else
+            lv_obj_align_to(t->lbl_unit, t->lbl_value,
+                            LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 2);
     }
 }

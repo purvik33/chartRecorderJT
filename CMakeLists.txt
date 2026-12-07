@@ -60,6 +60,7 @@ add_executable(recorder_ui
     src/ui/font_units_14.c
     src/ui/font_units_16.c
     src/ui/font_units_28.c
+    src/ui/font_value_96.c
     src/ui/scr_digital.c
     src/ui/scr_trend.c
     src/ui/scr_polar.c

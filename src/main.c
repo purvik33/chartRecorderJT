@@ -135,6 +135,7 @@ static unsigned long perf_n;
 static double perf_sum, perf_max;
 
 void scr_polar_debug(const char *cmd);
+void scr_digital_debug(const char *cmd);
 static void script_tick(lv_timer_t *t)
 {
     LV_UNUSED(t);
@@ -157,6 +158,9 @@ static void script_tick(lv_timer_t *t)
     else if (!strcmp(cmd, "wait"))         { }
     else if (!strcmp(cmd, "quit"))         exit(0);
     else if (!strncmp(cmd, "polar", 5))    scr_polar_debug(cmd);
+    else if (!strncmp(cmd, "dfocus", 6) || !strncmp(cmd, "dtap", 4) ||
+             !strncmp(cmd, "ddtap", 5))
+                                           scr_digital_debug(cmd);
     else                                   scr_menu_debug(cmd);
 }
 #endif

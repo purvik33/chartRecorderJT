@@ -33,6 +33,7 @@ LV_FONT_DECLARE(font_units_12);
 LV_FONT_DECLARE(font_units_14);
 LV_FONT_DECLARE(font_units_16);
 LV_FONT_DECLARE(font_units_28);
+LV_FONT_DECLARE(font_value_96);   /* digits + A-Z only: the enlarged tile on the digital screen */
 
 typedef enum {
     VIEW_DIGITAL = 0,
