@@ -52,9 +52,25 @@ static void polar_point(int bucket, float frac, float *x, float *y)
     *y = (float)CY + r * sinf(ang);
 }
 
+/* LVGL queues every lv_draw_line() as a draw task and its dispatcher
+ * walks the whole task list for each one - the cost grows much faster than
+ * the number of lines. A full day is 8 x 720 segments: on the Pi that took
+ * longer than the 30 s watchdog (the 3 Dec hang). Rendering the queue every
+ * FLUSH_LINES segments keeps the list short and the cost linear. */
+#define FLUSH_LINES 64
+
+static void layer_flush(lv_layer_t *layer, int *queued)
+{
+    if (++*queued < FLUSH_LINES) return;
+    lv_canvas_finish_layer(canvas, layer);
+    lv_canvas_init_layer(canvas, layer);
+    *queued = 0;
+}
+
 static void draw_chart(void)
 {
     lv_canvas_fill_bg(canvas, COL_BG, LV_OPA_COVER);
+    int queued = 0;
 
     lv_layer_t layer;
     lv_canvas_init_layer(canvas, &layer);
@@ -130,6 +146,7 @@ static void draw_chart(void)
                 ln.p1.x = px; ln.p1.y = py;
                 ln.p2.x = x;  ln.p2.y = y;
                 lv_draw_line(&layer, &ln);
+                layer_flush(&layer, &queued);
             }
             px = x; py = y;
             have_prev = 1;
@@ -283,6 +300,20 @@ static void pnext_cb(lv_event_t *e)
     LV_UNUSED(e);
     if (p_day_off > 0) { p_day_off--; load_day(); }
 }
+
+#ifdef RECORDER_SIM
+/* PC simulator: step the polar day from a script and time the redraw */
+void scr_polar_debug(const char *cmd)
+{
+    if (!built) return;
+    clock_t c0 = clock();
+    if (!strcmp(cmd, "polarprev"))      pprev_cb(NULL);
+    else if (!strcmp(cmd, "polarnext")) pnext_cb(NULL);
+    printf("POLAR %s day_off %d: %ld ms\n", cmd, p_day_off,
+           (long)((clock() - c0) * 1000 / CLOCKS_PER_SEC));
+    fflush(stdout);
+}
+#endif
 
 void scr_polar_build(lv_obj_t *parent)
 {

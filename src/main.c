@@ -130,6 +130,7 @@ static void script_shot(const char *file)
 static unsigned long perf_n;
 static double perf_sum, perf_max;
 
+void scr_polar_debug(const char *cmd);
 static void script_tick(lv_timer_t *t)
 {
     LV_UNUSED(t);
@@ -151,6 +152,7 @@ static void script_tick(lv_timer_t *t)
     else if (!strncmp(cmd, "shot ", 5))    script_shot(cmd + 5);
     else if (!strcmp(cmd, "wait"))         { }
     else if (!strcmp(cmd, "quit"))         exit(0);
+    else if (!strncmp(cmd, "polar", 5))    scr_polar_debug(cmd);
     else                                   scr_menu_debug(cmd);
 }
 #endif
