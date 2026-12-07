@@ -167,9 +167,17 @@ void event_log(const char *category, const char *fmt, ...)
     storage_note(STORE_EVENT, ok);
 }
 
+static void ev_rev(event_rec_t *out, int a, int b)
+{
+    for (; a < b; a++, b--) {
+        event_rec_t t = out[a]; out[a] = out[b]; out[b] = t;
+    }
+}
+
 int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
 {
-    int n = 0;
+    int n = 0, h0 = 0;
+    if (max <= 0) return 0;
     for (time_t day = t0; day <= t1 + 86400; day += 86400) {
         struct tm dt = loc_tm(day);
         char path[64];
@@ -177,6 +185,8 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
                  dt.tm_year + 1900, dt.tm_mon + 1, dt.tm_mday);
         FILE *f = fopen(path, "r");
         if (!f) continue;
+        int cy = -1, cm = -1, cd = -1;
+        time_t cmid = 0;
 
         char line[512];
         while (fgets(line, sizeof(line), f)) {
@@ -195,26 +205,41 @@ int events_load(time_t t0, time_t t1, event_rec_t *out, int max, int filter)
             if (filter == 1 && !strcmp(cat, "COMM")) continue;
             if (filter == 2 &&  strcmp(cat, "COMM")) continue;
 
-            struct tm tm = {0};
+            int y, mo, d, hh, mi, ss;
             if (sscanf(ts, "%4d-%2d-%2d %2d:%2d:%2d",
-                       &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-                       &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+                       &y, &mo, &d, &hh, &mi, &ss) != 6)
                 continue;
-            tm.tm_year -= 1900; tm.tm_mon -= 1; tm.tm_isdst = -1;
-            time_t t = mktime(&tm);
+            if (y != cy || mo != cm || d != cd) {   /* one mktime per date */
+                struct tm tm = {0};
+                tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
+                tm.tm_hour = 12; tm.tm_isdst = -1;
+                cmid = mktime(&tm) - 12 * 3600;
+                cy = y; cm = mo; cd = d;
+            }
+            time_t t = cmid + hh * 3600 + mi * 60 + ss;
             if (t < t0 || t > t1) continue;
 
-            if (n == max) {                 /* keep the newest `max` */
-                memmove(&out[0], &out[1], (size_t)(max - 1) * sizeof(out[0]));
-                n--;
+            /* keep the newest `max` in a ring (out[(h0 + i) % max]); the old
+             * shift-down-by-one on every extra row was quadratic on a busy
+             * day and ran on the touch-screen thread */
+            event_rec_t *r;
+            if (n < max) {
+                r = &out[n++];
+            } else {
+                r = &out[h0];
+                h0 = (h0 + 1) % max;
             }
-            event_rec_t *r = &out[n++];
             snprintf(r->ts,   sizeof(r->ts),   "%s", ts);
             snprintf(r->cat,  sizeof(r->cat),  "%s", cat);
             snprintf(r->desc, sizeof(r->desc), "%s", desc);
             snprintf(r->user, sizeof(r->user), "%s", user);
         }
         fclose(f);
+    }
+    if (h0) {                       /* rotate back into chronological order */
+        ev_rev(out, 0, h0 - 1);
+        ev_rev(out, h0, n - 1);
+        ev_rev(out, 0, n - 1);
     }
     return n;   /* chronological; callers render newest-first */
 }

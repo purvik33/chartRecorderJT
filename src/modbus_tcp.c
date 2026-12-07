@@ -11,6 +11,7 @@
 #include "users.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -562,7 +563,7 @@ static int nm_conn_for_dev(const char *dev, char *out, size_t outsz)
 }
 #endif
 
-void net_apply(void)
+static void net_apply_run(app_cfg_t *c)
 {
 #if !defined(_WIN32) && defined(RECORDER_PI)
     /* Raspberry Pi OS (bookworm) uses NetworkManager. Resolve the eth0
@@ -574,37 +575,37 @@ void net_apply(void)
         return;
     }
     int rc;
-    if (g_cfg.net_dhcp) {
+    if (c->net_dhcp) {
         char *mod[] = { "nmcli", "con", "mod", conn,
                         "ipv4.method", "auto", NULL };
         rc = run_argv(mod);
     } else {
         /* mask string -> prefix length */
         unsigned m[4] = { 0, 0, 0, 0 };
-        sscanf(g_cfg.net_mask, "%u.%u.%u.%u", &m[0], &m[1], &m[2], &m[3]);
+        sscanf(c->net_mask, "%u.%u.%u.%u", &m[0], &m[1], &m[2], &m[3]);
         uint32_t mm = m[0] << 24 | m[1] << 16 | m[2] << 8 | m[3];
         int prefix = 0;
         while (mm & 0x80000000u) { prefix++; mm <<= 1; }
         char addr[32];
-        snprintf(addr, sizeof(addr), "%s/%d", g_cfg.net_ip, prefix);
+        snprintf(addr, sizeof(addr), "%s/%d", c->net_ip, prefix);
         char *mod[] = { "nmcli", "con", "mod", conn,
                         "ipv4.method", "manual",
                         "ipv4.addresses", addr,
-                        "ipv4.gateway", g_cfg.net_gw,
-                        "ipv4.dns", g_cfg.net_dns, NULL };
+                        "ipv4.gateway", c->net_gw,
+                        "ipv4.dns", c->net_dns, NULL };
         rc = run_argv(mod);
     }
     if (rc == 0) {
-        char *up[] = { "nmcli", "con", "up", conn, NULL };
+        char *up[] = { "nmcli", "--wait", "45", "con", "up", conn, NULL };
         rc = run_argv(up);
     }
     event_log("CONFIG", "Network settings %s (%s)",
               rc == 0 ? "applied" : "apply FAILED",
-              g_cfg.net_dhcp ? "DHCP" : g_cfg.net_ip);
+              c->net_dhcp ? "DHCP" : c->net_ip);
 #else
     /* simulator: settings are stored and take effect on the recorder */
     event_log("CONFIG", "Network settings saved (%s)",
-              g_cfg.net_dhcp ? "DHCP" : g_cfg.net_ip);
+              c->net_dhcp ? "DHCP" : c->net_ip);
 #endif
 }
 
@@ -652,11 +653,11 @@ int wifi_scan(char (*out)[33], int max)
     return n;
 }
 
-void wifi_apply(void)
+static void wifi_apply_run(app_cfg_t *c)
 {
 #if !defined(_WIN32) && defined(RECORDER_PI)
     int rc = 0;
-    if (!g_cfg.wifi_enable) {
+    if (!c->wifi_enable) {
         char *off[] = { "nmcli", "radio", "wifi", "off", NULL };
         rc = run_argv(off);
     } else {
@@ -666,38 +667,79 @@ void wifi_apply(void)
             /* `nmcli dev wifi connect` names the resulting profile after
              * the SSID; SSID/password are passed as separate argv elements
              * so they are never parsed as shell syntax */
-            char *conn[] = { "nmcli", "dev", "wifi", "connect",
-                             g_cfg.wifi_ssid, "password", g_cfg.wifi_pass,
+            char *conn[] = { "nmcli", "--wait", "45", "dev", "wifi", "connect",
+                             c->wifi_ssid, "password", c->wifi_pass,
                              NULL };
             rc = run_argv(conn);
         }
-        if (rc == 0 && !g_cfg.wifi_dhcp) {
+        if (rc == 0 && !c->wifi_dhcp) {
             unsigned m[4] = { 0, 0, 0, 0 };
-            sscanf(g_cfg.wifi_mask, "%u.%u.%u.%u",
+            sscanf(c->wifi_mask, "%u.%u.%u.%u",
                    &m[0], &m[1], &m[2], &m[3]);
             uint32_t mm = m[0] << 24 | m[1] << 16 | m[2] << 8 | m[3];
             int prefix = 0;
             while (mm & 0x80000000u) { prefix++; mm <<= 1; }
             char addr[32];
-            snprintf(addr, sizeof(addr), "%s/%d", g_cfg.wifi_ip, prefix);
-            char *mod[] = { "nmcli", "con", "mod", g_cfg.wifi_ssid,
+            snprintf(addr, sizeof(addr), "%s/%d", c->wifi_ip, prefix);
+            char *mod[] = { "nmcli", "con", "mod", c->wifi_ssid,
                             "ipv4.method", "manual",
                             "ipv4.addresses", addr,
-                            "ipv4.gateway", g_cfg.wifi_gw, NULL };
+                            "ipv4.gateway", c->wifi_gw, NULL };
             rc = run_argv(mod);
             if (rc == 0) {
-                char *up[] = { "nmcli", "con", "up", g_cfg.wifi_ssid, NULL };
+                char *up[] = { "nmcli", "--wait", "45", "con", "up", c->wifi_ssid, NULL };
                 rc = run_argv(up);
             }
         }
     }
     event_log("CONFIG", "Wi-Fi %s (%s)%s",
-              g_cfg.wifi_enable ? "connecting" : "disabled",
-              g_cfg.wifi_enable ? g_cfg.wifi_ssid : "-",
+              c->wifi_enable ? "connecting" : "disabled",
+              c->wifi_enable ? c->wifi_ssid : "-",
               rc == 0 ? "" : " - FAILED");
 #else
     event_log("CONFIG", "Wi-Fi settings saved (%s, %s)",
-              g_cfg.wifi_enable ? "enabled" : "disabled",
-              g_cfg.wifi_ssid[0] ? g_cfg.wifi_ssid : "-");
+              c->wifi_enable ? "enabled" : "disabled",
+              c->wifi_ssid[0] ? c->wifi_ssid : "-");
 #endif
 }
+
+/* nmcli can take a long time ("con up" waits for DHCP / the access point,
+ * up to its --wait limit). Run on the touch-screen thread that would stop
+ * the screen and trip the 30 s watchdog, and on the web thread it would
+ * stall every browser. So each apply runs on its own detached thread with
+ * a snapshot of the settings taken at the moment Save was pressed; one
+ * mutex keeps two applies from running nmcli at the same time. */
+typedef struct { int wifi; app_cfg_t cfg; } net_job_t;
+static pthread_mutex_t net_job_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void *net_job_thread(void *arg)
+{
+    net_job_t *j = (net_job_t *)arg;
+    pthread_mutex_lock(&net_job_mtx);
+    if (j->wifi) wifi_apply_run(&j->cfg);
+    else         net_apply_run(&j->cfg);
+    pthread_mutex_unlock(&net_job_mtx);
+    free(j);
+    return NULL;
+}
+
+static void net_job_start(int wifi)
+{
+    net_job_t *j = (net_job_t *)malloc(sizeof(*j));
+    if (!j) { event_log("CONFIG", "Network apply FAILED: out of memory");
+              return; }
+    j->wifi = wifi;
+    j->cfg  = g_cfg;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, net_job_thread, j) != 0) {
+        free(j);
+        event_log("CONFIG", "Network apply FAILED: no worker thread");
+    }
+    pthread_attr_destroy(&at);
+}
+
+void net_apply(void)  { net_job_start(0); }
+void wifi_apply(void) { net_job_start(1); }

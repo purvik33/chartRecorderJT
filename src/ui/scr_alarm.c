@@ -272,11 +272,15 @@ static void mode_cb(lv_event_t *e)
     else                fill_events();
 }
 
-/* From older (unbounded back) */
+/* From older. The range is at most RANGE_DAYS long (the same 31-day cap
+ * as exports): going further back drags the To day along, so any old day
+ * can still be reached but one view never reads months of files. */
+#define RANGE_DAYS 31
 static void fprev_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     from_off++;
+    if (from_off - to_off > RANGE_DAYS - 1) to_off = from_off - (RANGE_DAYS - 1);
     page = 0;
     fill_range();
 }
@@ -296,7 +300,13 @@ static void tprev_cb(lv_event_t *e)
 static void tnext_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    if (to_off > 0) { to_off--; page = 0; fill_range(); }
+    if (to_off > 0) {
+        to_off--;
+        if (from_off - to_off > RANGE_DAYS - 1)
+            from_off = to_off + (RANGE_DAYS - 1);
+        page = 0;
+        fill_range();
+    }
 }
 
 static void ppage_cb(lv_event_t *e)

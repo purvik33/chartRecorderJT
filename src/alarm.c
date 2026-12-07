@@ -398,9 +398,24 @@ static int alarm_split(char *line, char *ts, size_t nts, char *ch, size_t nch,
     return ts[0] && ch[0] && ty[0] && ev[0];
 }
 
+/* reverse out[a..b] in place (used to rotate the ring into order) */
+static void arec_rev(alarm_rec_t *out, int a, int b)
+{
+    for (; a < b; a++, b--) {
+        alarm_rec_t t = out[a]; out[a] = out[b]; out[b] = t;
+    }
+}
+
+/* The newest `max` SET records are kept in a ring: out[(h0 + i) % max] is
+ * the i-th oldest. Before, every record past `max` shifted the whole array
+ * down by one - on a busy alarm log (a channel chattering round a limit for
+ * weeks) that was millions of large copies on the touch-screen thread. */
+#define AR(i) out[(h0 + (i)) % max]
+
 int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
 {
-    int n = 0;
+    int n = 0, h0 = 0;
+    if (max <= 0) return 0;
 
     for (time_t day = t0 - 86400; day <= t1 + 86400; day += 86400) {
         struct tm dt = loc_tm(day);
@@ -410,9 +425,18 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
         FILE *f = fopen(path, "r");
         if (!f) continue;
 
+        /* one mktime per file date, not per line */
+        int cy = -1, cm = -1, cd = -1;
+        time_t cmid = 0;
+
         char line[220];
         while (fgets(line, sizeof(line), f)) {
             if (!strncmp(line, "timestamp", 9)) continue;
+            if (!strchr(line, '\n') && !feof(f)) {   /* over-long: skip rest */
+                int c;
+                while ((c = fgetc(f)) != EOF && c != '\n') { }
+                continue;
+            }
 
             char ts[24] = "", ch[8] = "", tag[16] = "", ty[8] = "",
                  ev[8] = "", vv[20] = "";
@@ -425,15 +449,19 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
              * so only HIGH / LOW / OPEN appear in the history. */
             if (!strcmp(ty, "COMM")) continue;
 
-            struct tm tm = {0};
+            int y, mo, d, hh, mi, ss;
             if (sscanf(ts, "%4d-%2d-%2d %2d:%2d:%2d",
-                       &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-                       &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+                       &y, &mo, &d, &hh, &mi, &ss) != 6)
                 continue;
-            tm.tm_year -= 1900;
-            tm.tm_mon  -= 1;
-            tm.tm_isdst = -1;
-            time_t t = mktime(&tm);
+            if (y != cy || mo != cm || d != cd) {
+                struct tm tm = {0};
+                tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
+                tm.tm_hour = 12;           /* noon: clear of any DST edge */
+                tm.tm_isdst = -1;
+                cmid = mktime(&tm) - 12 * 3600;
+                cy = y; cm = mo; cd = d;
+            }
+            time_t t = cmid + hh * 3600 + mi * 60 + ss;
 
             if (!strcmp(ev, "SET")) {
                 if (t < t0 || t > t1) continue;
@@ -441,19 +469,25 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
                  * still open means that episode ended (recorder restart or
                  * re-trigger) - close it so it isn't shown as perpetually
                  * ACTIVE while the channel now reads normal */
+                /* every SET closes the one before it, so only the latest
+                 * record of this channel/type can still be open: stop at
+                 * it (the old scan went through all `max` records for
+                 * every SET once that channel's alarm was cleared) */
                 for (int k = n - 1; k >= 0; k--)
-                    if (!strcmp(out[k].ch, ch) &&
-                        !strcmp(out[k].type, ty) && out[k].clr_ts[0] == 0) {
-                        snprintf(out[k].clr_ts, sizeof(out[k].clr_ts),
-                                 "%s", ts);
+                    if (!strcmp(AR(k).ch, ch) && !strcmp(AR(k).type, ty)) {
+                        if (AR(k).clr_ts[0] == 0)
+                            snprintf(AR(k).clr_ts, sizeof(AR(k).clr_ts),
+                                     "%s", ts);
                         break;
                     }
-                if (n == max) {          /* keep the newest */
-                    memmove(&out[0], &out[1],
-                            (size_t)(max - 1) * sizeof(out[0]));
-                    n--;
+                alarm_rec_t *r;
+                if (n < max) {
+                    r = &AR(n);
+                    n++;
+                } else {                  /* full: drop the oldest */
+                    r = &out[h0];
+                    h0 = (h0 + 1) % max;
                 }
-                alarm_rec_t *r = &out[n++];
                 snprintf(r->ch,  sizeof(r->ch),  "%s", ch);
                 snprintf(r->tag, sizeof(r->tag), "%s", tag);
                 snprintf(r->type, sizeof(r->type), "%s", ty);
@@ -464,16 +498,15 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
             } else {
                 /* attach ACK / CLEAR to the latest matching open record */
                 for (int i = n - 1; i >= 0; i--) {
-                    if (strcmp(out[i].ch, ch) || strcmp(out[i].type, ty))
+                    alarm_rec_t *r = &AR(i);
+                    if (strcmp(r->ch, ch) || strcmp(r->type, ty))
                         continue;
-                    if (!strcmp(ev, "ACK") && out[i].ack_ts[0] == 0) {
-                        snprintf(out[i].ack_ts, sizeof(out[i].ack_ts),
-                                 "%s", ts);
+                    if (!strcmp(ev, "ACK") && r->ack_ts[0] == 0) {
+                        snprintf(r->ack_ts, sizeof(r->ack_ts), "%s", ts);
                         break;
                     }
-                    if (!strcmp(ev, "CLEAR") && out[i].clr_ts[0] == 0) {
-                        snprintf(out[i].clr_ts, sizeof(out[i].clr_ts),
-                                 "%s", ts);
+                    if (!strcmp(ev, "CLEAR") && r->clr_ts[0] == 0) {
+                        snprintf(r->clr_ts, sizeof(r->clr_ts), "%s", ts);
                         break;
                     }
                     if (!strcmp(ev, "ACK") || !strcmp(ev, "CLEAR"))
@@ -483,8 +516,15 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
         }
         fclose(f);
     }
+    /* rotate the ring so out[0] is the oldest again (chronological) */
+    if (h0) {
+        arec_rev(out, 0, h0 - 1);
+        arec_rev(out, h0, n - 1);
+        arec_rev(out, 0, n - 1);
+    }
     return n;
 }
+#undef AR
 
 int alarm_get_history(alarm_evt_t *out, int max)
 {
