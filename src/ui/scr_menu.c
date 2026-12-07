@@ -1672,7 +1672,7 @@ static void usb_status_update(void)
 {
     char usb[128];
     if (!lbl_usb) return;
-    if (usb_find(usb, sizeof(usb))) {
+    if (usb_present(usb, sizeof(usb))) {
         lv_label_set_text_fmt(lbl_usb, LV_SYMBOL_USB "  USB drive ready (%s)", usb);
         lv_obj_set_style_text_color(lbl_usb, COL_ACCENT, 0);
     } else {

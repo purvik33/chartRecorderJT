@@ -21,6 +21,7 @@ static void *sim_thread(void *arg)
 {
     (void)arg;
     while (1) {
+        hb_beat(HB_COMM);
         data_lock();
         data_sim_step();
         data_unlock();

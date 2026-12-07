@@ -1,6 +1,10 @@
 [Unit]
 Description=Paperless recorder UI (kiosk)
 After=systemd-user-sessions.service
+# Never give up restarting: by default systemd stops trying after 5 quick
+# failures (e.g. the display not ready yet at power-up) and the recorder
+# would then stay off until someone reboots it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -11,6 +15,10 @@ ExecStartPre=/usr/bin/pinctrl set 17 a3
 ExecStart=/home/rishi/recorder/build/recorder_ui /dev/dri/by-path/platform-gpu-card /dev/input/by-id/usb-Weida_Hi-Tech_CoolTouchR_System-event-if00
 Restart=always
 RestartSec=2
+# Software watchdog: the recorder sends a heartbeat every 10 s from its
+# screen loop, and only while the card-polling and storage threads are
+# alive. No heartbeat for 30 s = hung -> systemd restarts it.
+WatchdogSec=30
 User=root
 StandardOutput=journal
 StandardError=journal

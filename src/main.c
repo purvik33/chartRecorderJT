@@ -64,6 +64,10 @@ static void recorder_stop_log(void)
 static volatile sig_atomic_t stop_req;
 static void on_term(int sig) { (void)sig; stop_req = 1; }
 
+/* a polling / storage thread silent for this long counts as hung (a
+ * healthy pass takes well under 10 s even with every card unplugged) */
+#define HB_STALL_S 120
+
 /* Minimal, dependency-free sd_notify(3): lets systemd's software watchdog
  * (WatchdogSec=) detect a hung UI thread and restart us - no libsystemd. */
 #ifndef _WIN32
@@ -250,7 +254,23 @@ int main(int argc, char **argv)
         time_t nowt = time(NULL);
         if (nowt - last_wd >= 10 || nowt < last_wd) {
             last_wd = nowt;
-            sd_notify_raw("WATCHDOG=1");
+            /* ...and only while the card-polling and storage threads are
+             * alive too: a recorder with a working screen that no longer
+             * measures or stores must be restarted as well. Both threads
+             * pass their heartbeat at least every few seconds; HB_STALL_S
+             * is far above anything a healthy pass can take. */
+            static int stall_told;
+            int ca = hb_age(HB_COMM), la = hb_age(HB_LOGGER);
+            if (ca < HB_STALL_S && la < HB_STALL_S) {
+                sd_notify_raw("WATCHDOG=1");
+            } else if (!stall_told) {
+                stall_told = 1;
+                fprintf(stderr, "recorder: %s thread silent for %d s - "
+                        "watchdog heartbeat stopped, restart expected\n",
+                        ca >= HB_STALL_S ? "card polling" : "data storage",
+                        ca >= HB_STALL_S ? ca : la);
+                fflush(stderr);
+            }
         }
         if (stop_req) exit(0);
     }

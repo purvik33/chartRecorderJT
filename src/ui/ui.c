@@ -577,7 +577,7 @@ static void refresh_timer_cb(lv_timer_t *t)
     wifi_icon_update();
 
     { char u[128];
-      if (usb_find(u, sizeof u)) ui_hidden(lbl_usb, 0);
+      if (usb_present(u, sizeof u)) ui_hidden(lbl_usb, 0);
       else                       ui_hidden(lbl_usb, 1); }
 
     if (eth_present()) ui_hidden(eth_ic, 0);

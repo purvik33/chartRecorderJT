@@ -98,4 +98,16 @@ int  data_live_get(int ch, time_t t, float *v);
  * ring under ONE lock: val/ok are [n][secs], ok = 0 where no sample */
 void data_live_copy(int ch0, int n, time_t t0, int secs, float *val, uint8_t *ok);
 
+/* ---- thread heartbeats ----
+ * The systemd watchdog is fed from the screen loop, so by itself it only
+ * catches a frozen screen. The two threads the recorder exists for - card
+ * polling and data storage - call hb_beat() every pass; the screen loop
+ * stops feeding the watchdog when one of them has been silent too long,
+ * so a recorder that LOOKS alive but no longer measures or stores gets
+ * restarted too. Monotonic clock: a wall-clock step cannot fake a stall. */
+enum { HB_COMM = 0, HB_LOGGER, HB_COUNT };
+void hb_beat(int who);
+int  hb_age(int who);      /* whole seconds since the last beat (or since
+                            * start-up when the thread has not beaten yet) */
+
 #endif

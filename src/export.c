@@ -95,6 +95,53 @@ int usb_find(char *out, size_t n)
 static int file_sync(FILE *f) { return fsync(fileno(f)); }
 #endif
 
+/* ---- USB drive status for the screen ----
+ * usb_find() walks /media and stat()s the mount point. On a stick that was
+ * pulled while mounted, or one that is failing, those calls can block in
+ * the kernel for tens of seconds - on the screen thread (it asked once a
+ * second for the status-bar icon) that froze the display until the
+ * watchdog restarted the recorder. So one background thread does the
+ * probing and the screen only reads its last answer. Export workers keep
+ * calling usb_find() themselves: they may wait. */
+static pthread_mutex_t usbw_mx = PTHREAD_MUTEX_INITIALIZER;
+static int  usbw_started, usbw_have;
+static char usbw_path[128];
+
+static void *usbw_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        char p[128] = "";
+        int have = usb_find(p, sizeof(p));
+        pthread_mutex_lock(&usbw_mx);
+        usbw_have = have;
+        snprintf(usbw_path, sizeof(usbw_path), "%s", p);
+        pthread_mutex_unlock(&usbw_mx);
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+int usb_present(char *out, size_t n)
+{
+    pthread_mutex_lock(&usbw_mx);
+    if (!usbw_started) {
+        usbw_started = 1;
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &at, usbw_thread, NULL) != 0)
+            usbw_started = 0;                 /* try again next call */
+        pthread_attr_destroy(&at);
+    }
+    int have = usbw_have;
+    if (out && n) snprintf(out, n, "%s", have ? usbw_path : "");
+    pthread_mutex_unlock(&usbw_mx);
+    return have;
+}
+
 /* ---- job state ----------------------------------------------------------
  * One export at a time, on its own thread. The exports below read the
  * progress / cancel words; only the job thread runs them. */
@@ -725,7 +772,9 @@ int export_job_start(int kind, time_t t0, time_t t1, char *msg, size_t msglen)
 {
     if (!range_ok(t0, t1, msg, msglen)) return -1;
     char usb[128];
-    if (!usb_find(usb, sizeof(usb))) {
+    /* called from the screen: the cached status only (the worker probes
+     * the drive itself and reports if it has gone) */
+    if (!usb_present(usb, sizeof(usb))) {
         snprintf(msg, msglen, "USB drive not connected");
         return -1;
     }

@@ -475,6 +475,7 @@ static void *logger_thread(void *arg)
     int  write_fail = 0;
     while (1) {
         sleep_to_next_second();
+        hb_beat(HB_LOGGER);          /* the watchdog also covers this loop */
 
         int iv = g_cfg.store_interval;
         if (iv < 1) iv = 1;            /* 1 s .. 1 h */

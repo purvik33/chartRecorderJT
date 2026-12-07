@@ -129,8 +129,17 @@ static void mb_de_set(int on)
 
 static serial_t serial_open(const char *port, int baud)
 {
-    int fd = open(port, O_RDWR | O_NOCTTY);
+    /* O_NONBLOCK for the open only: without it open() waits for the
+     * modem "carrier" line when the port's saved settings lack CLOCAL -
+     * for ever on a 3-wire RS-485 port. Blocking reads (with the VTIME
+     * time-out below) are switched back on right after. */
+    int fd = open(port, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return SERIAL_BAD;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+        close(fd);
+        return SERIAL_BAD;
+    }
 
     speed_t sp;
     switch (baud) {
@@ -155,6 +164,12 @@ static serial_t serial_open(const char *port, int baud)
     cfsetispeed(&tio, sp);
     cfsetospeed(&tio, sp);
     tio.c_cflag |= CLOCAL | CREAD;
+    /* no hardware / software flow control: with CRTSCTS left on from an
+     * earlier user of the port, write() and tcdrain() wait for a CTS that
+     * never comes and the polling thread (and any settings page waiting
+     * for the bus) would hang */
+    tio.c_cflag &= ~CRTSCTS;
+    tio.c_iflag &= ~(IXON | IXOFF | IXANY);
     tio.c_cc[VMIN]  = 0;
     tio.c_cc[VTIME] = 2;   /* 200 ms read timeout */
     tcsetattr(fd, TCSANOW, &tio);
@@ -554,6 +569,7 @@ void *comm_modbus_thread(void *arg)
     int first_ok[5]  = { 0 };   /* types read since the card first answered */
 
     while (1) {
+        hb_beat(HB_COMM);            /* the watchdog also covers this loop */
         serial_t cur;
         pthread_mutex_lock(&bus_mtx);
         cur = bus;

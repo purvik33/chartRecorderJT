@@ -17,6 +17,11 @@
 /* find first removable/USB drive; returns 1 and fills path if found */
 int usb_find(char *out, size_t n);
 
+/* the same answer for the SCREEN thread: never blocks. A background thread
+ * probes about once a second and this returns its last result (the real
+ * probe can stall for a long time on a pulled or failing stick). */
+int usb_present(char *out, size_t n);
+
 enum { EXPORT_DATA = 0, EXPORT_ALARMS, EXPORT_EVENTS, EXPORT_PDF };
 
 /* start an export of [t0, t1] in the background.

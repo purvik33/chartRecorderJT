@@ -4,12 +4,42 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include <time.h>
 
 channel_t g_ch[CH_TOTAL];
 static pthread_mutex_t data_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void data_lock(void)   { pthread_mutex_lock(&data_mtx); }
 void data_unlock(void) { pthread_mutex_unlock(&data_mtx); }
+
+/* ---- thread heartbeats (see data_model.h) ---- */
+static long hb_now(void)
+{
+    struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (long)ts.tv_sec;
+#endif
+    timespec_get(&ts, TIME_UTC);
+    return (long)ts.tv_sec;
+}
+
+static volatile long hb_last[HB_COUNT];
+static volatile long hb_start;
+
+void hb_beat(int who)
+{
+    if (who >= 0 && who < HB_COUNT) hb_last[who] = hb_now();
+}
+
+int hb_age(int who)
+{
+    if (who < 0 || who >= HB_COUNT) return 0;
+    long now = hb_now();
+    if (!hb_start) hb_start = now;
+    long last = hb_last[who] ? hb_last[who] : hb_start;
+    long age = now - last;
+    return age < 0 ? 0 : (int)age;
+}
 
 const char *disp_str(char *buf, int n, double v, int dec)
 {
