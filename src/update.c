@@ -311,6 +311,75 @@ out:
     return rc;
 }
 
+/* file name made of letters, digits and . _ - only (goes into a URL) */
+static int plain_name(const char *s)
+{
+    if (!*s || *s == '.') return 0;
+    for (; *s; s++)
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9') || *s == '.' || *s == '_' ||
+              *s == '-'))
+            return 0;
+    return 1;
+}
+
+int update_fetch_repo_file(const char *repo, const char *dir,
+                           const char *suffix, const char *outfile,
+                           char *name, int name_n, char *err, int err_n)
+{
+    static char body[65536];            /* listing of one small folder */
+    static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    char auth[120], cmd[620], nm[100], best[100] = "";
+    int rc = -1;
+
+    if (name_n > 0) name[0] = 0;
+    if (!valid_repo(repo) || !plain_name(dir)) {
+        snprintf(err, (size_t)err_n, "Repository '%s' has invalid characters",
+                 repo);
+        return -1;
+    }
+    pthread_mutex_lock(&mtx);
+    auth_arg(auth, sizeof(auth));
+    snprintf(cmd, sizeof(cmd),
+             "curl -sL -m 20 %s"
+             "\"https://api.github.com/repos/%s/contents/%s\"",
+             auth, repo, dir);
+    if (run_capture(cmd, body, sizeof(body)) != 0) {
+        snprintf(err, (size_t)err_n,
+                 "Update server not reachable - check the network");
+        goto out;
+    }
+    /* a folder listing is an array of objects, each with a "name"; the
+     * listing is in name order, so the last match is the highest name */
+    {
+        const char *p = body;
+        while ((p = json_str(p, "name", nm, sizeof(nm))) != NULL)
+            if (ends_with_nocase(nm, suffix) && plain_name(nm))
+                snprintf(best, sizeof(best), "%s", nm);
+    }
+    if (!best[0]) {
+        snprintf(err, (size_t)err_n, "No %s file in the folder %s of %s",
+                 suffix, dir, repo);
+        rc = 1;
+        goto out;
+    }
+    remove(outfile);
+    snprintf(cmd, sizeof(cmd),
+             "curl -sL -m 120 %s-H \"Accept: application/vnd.github.raw\""
+             " -o %s \"https://api.github.com/repos/%s/contents/%s/%s\"",
+             auth, outfile, repo, dir, best);
+    if (system(cmd) != 0) {
+        remove(outfile);
+        snprintf(err, (size_t)err_n, "Download failed - try again");
+        goto out;
+    }
+    if (name_n > 0) snprintf(name, (size_t)name_n, "%s", best);
+    rc = 0;
+out:
+    pthread_mutex_unlock(&mtx);
+    return rc;
+}
+
 static void *check_thread(void *a)
 {
     (void)a;

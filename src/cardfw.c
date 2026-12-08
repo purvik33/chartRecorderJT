@@ -14,6 +14,7 @@
 
 #define CF_MAX_CARDS  5
 #define CF_FILE       "card_fw.jfw"     /* downloaded file, working directory */
+#define CF_REPO_DIR   "card_firmware"   /* folder of the repository        */
 #define CF_FILE_MAX   65536             /* firmware area of the card: 56304 */
 
 /* what to do with one card */
@@ -133,9 +134,19 @@ static void *check_thread(void *a)
     if (local) {
         if (load_file(local, err, sizeof(err)) != 0) goto fail;
     } else {
-        if (update_fetch_asset(repo, ".jfw", CF_FILE, name, sizeof(name),
-                               tag, sizeof(tag), err, sizeof(err)) != 0)
+        /* 1. a file pushed into the folder card_firmware of the repository,
+         * 2. else a file attached to one of its releases */
+        int r = update_fetch_repo_file(repo, CF_REPO_DIR, ".jfw", CF_FILE,
+                                       name, sizeof(name), err, sizeof(err));
+        if (r < 0) goto fail;
+        if (r > 0 &&
+            update_fetch_asset(repo, ".jfw", CF_FILE, name, sizeof(name),
+                               tag, sizeof(tag), err, sizeof(err)) != 0) {
+            snprintf(err, sizeof(err),
+                     "No card firmware (.jfw) on github.com/%s: neither in"
+                     " the folder %s nor on a release", repo, CF_REPO_DIR);
             goto fail;
+        }
         if (load_file(CF_FILE, err, sizeof(err)) != 0) goto fail;
     }
 

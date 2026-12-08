@@ -1,13 +1,14 @@
 /* cardfw.h - firmware update of the input cards (iUAI_8CH) from GitHub.
  *
- * Works like the software update (update.h): the newest release of the
- * GitHub repository that carries a card firmware file (*.jfw) is
- * downloaded, the file is checked (header, length, CRC-32, product), the
+ * Works like the software update (update.h): the card firmware file
+ * (*.jfw) is downloaded from the GitHub repository - from its folder
+ * card_firmware (a file that was simply pushed there; with several files
+ * the last in name order), else from the newest release that carries one.
+ * The file is checked (header, length, CRC-32, product), the
  * version it holds is compared with what each card runs, and on request it
  * is loaded onto the cards over the Card link, one card after the other.
  *
- * Repository: recorder.ini [update] card_repo; empty = update_repo, so the
- * .jfw can simply be attached to the recorder's own release.
+ * Repository: recorder.ini [update] card_repo; empty = update_repo.
  *
  * Both steps run in a worker thread; the screen polls cardfw_state() /
  * cardfw_message(). Every step is written to the event log. */

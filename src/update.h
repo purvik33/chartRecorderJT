@@ -37,4 +37,13 @@ int update_fetch_asset(const char *repo, const char *suffix,
                        const char *outfile, char *name, int name_n,
                        char *tag, int tag_n, char *err, int err_n);
 
+/* Download a file whose name ends in `suffix` from the folder `dir` of the
+ * repository's default branch (a file that was simply pushed / uploaded to
+ * the repository). With several such files the last one in name order is
+ * taken. Returns 0, 1 when the folder holds no such file, -1 on an error;
+ * err has a text for the operator in both non-zero cases. Blocking. */
+int update_fetch_repo_file(const char *repo, const char *dir,
+                           const char *suffix, const char *outfile,
+                           char *name, int name_n, char *err, int err_n);
+
 #endif

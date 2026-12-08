@@ -4052,9 +4052,10 @@ static void build_update_form(void)
 
     lv_obj_t *cnote = lv_label_create(panel);
     lv_label_set_text(cnote,
-        "The newest release that carries a card firmware file (.jfw) is"
-        " downloaded and checked, then loaded onto each card that runs an"
-        " older version, one card after the other. The other cards go on"
+        "The card firmware file (.jfw) is taken from the folder"
+        " card_firmware of the repository, else from its newest release"
+        " that carries one. It is checked, then loaded onto each card that"
+        " runs an older version, one card after the other. The other cards go on"
         " measuring; calibration and settings of the card are kept. If an"
         " update is interrupted the card waits in boot mode: check and"
         " install again.");
