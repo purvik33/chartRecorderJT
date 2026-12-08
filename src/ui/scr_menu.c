@@ -316,6 +316,259 @@ static lv_obj_t *form_ta(lv_obj_t *row, const char *init)
     return ta;
 }
 
+/* ---- grid picker ----------------------------------------------------------
+ * Every list of choices in the settings opens as a grid of buttons, like the
+ * days of the calendar, instead of a list that has to be scrolled: all the
+ * choices are on the screen at once and one tap selects. The 7" panel has
+ * the room for it.
+ *
+ * The form fields stay LVGL dropdowns (they show the current choice and all
+ * the existing code reads and sets them as before); only what opens on a tap
+ * is replaced. lv_dropdown_create() is redirected to gp_dropdown_create()
+ * below, so every dropdown of this file gets it.
+ * A list too long for the screen (many Wi-Fi networks) scrolls inside the
+ * grid. */
+#define GP_MAX      64          /* choices shown */
+#define GP_GAP      8
+#define GP_BTN_H    50
+#define GP_PAD      14
+#define GP_NOTIFY_SAME  LV_OBJ_FLAG_USER_1  /* dropdown: tell the form even when the shown choice is tapped again */
+
+typedef void (*gp_done_t)(int sel);
+
+static lv_obj_t *gp_ov;         /* the overlay; NULL = closed */
+static lv_obj_t *gp_dd;         /* dropdown being set, or NULL */
+static gp_done_t gp_done;       /* else: called with the choice */
+
+static void gp_close(void)
+{
+    if (gp_ov) { lv_obj_delete_async(gp_ov); gp_ov = NULL; }
+    gp_dd = NULL;
+    gp_done = NULL;
+}
+
+static void gp_pick(int idx)
+{
+    lv_obj_t *dd = gp_dd;
+    gp_done_t done = gp_done;
+    gp_close();
+    if (dd) {
+        uint32_t id = (uint32_t)idx;
+        int same = lv_dropdown_get_selected(dd) == id &&
+                   lv_dropdown_get_text(dd) == NULL &&
+                   !lv_obj_has_flag(dd, GP_NOTIFY_SAME);
+        if (same) return;
+        lv_dropdown_set_selected(dd, id);
+        lv_obj_send_event(dd, LV_EVENT_VALUE_CHANGED, &id);
+    } else if (done) {
+        done(idx);
+    }
+}
+
+static void gp_btn_cb(lv_event_t *e)
+{
+    gp_pick((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void gp_cancel_cb(lv_event_t *e)
+{
+    /* the dimmed area around the card, or the Close button */
+    if (lv_event_get_target(e) != lv_event_get_current_target(e)) return;
+    gp_close();
+}
+
+/* opts: choices separated by '\n' (the dropdown format); sel: the current
+ * one, -1 = none marked */
+static void gp_open(const char *title, const char *opts, int sel)
+{
+    static char buf[2048];
+    char *item[GP_MAX];
+    int   n = 0;
+
+    gp_close();
+    snprintf(buf, sizeof buf, "%s", opts ? opts : "");
+    for (char *p = buf; n < GP_MAX; ) {
+        item[n++] = p;
+        char *q = strchr(p, '\n');
+        if (!q) break;
+        *q = 0;
+        p = q + 1;
+    }
+
+    /* button width from the longest text; columns from what fits */
+    const lv_font_t *font = LV_FONT_DEFAULT;
+    int tw = 0;
+    for (int i = 0; i < n; i++) {
+        lv_point_t sz;
+        lv_text_get_size(&sz, item[i], font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (sz.x > tw) tw = sz.x;
+    }
+    const int avail_w = 800 - 2 * 16 - 2 * GP_PAD;
+    const int avail_h = 480 - 2 * 12 - 2 * GP_PAD - 44;     /* 44 = title row */
+    int bw = tw + 26;
+    if (bw < 70) bw = 70;
+    if (bw > avail_w) bw = avail_w;
+    int cols = (avail_w + GP_GAP) / (bw + GP_GAP);
+    if (cols < 1) cols = 1;
+    if (cols > n) cols = n;
+    int rows = (n + cols - 1) / cols;
+    cols = (n + rows - 1) / rows;               /* even rows: 19 -> 5 x 4, not 6 + 6 + 6 + 1 */
+    if (n <= 6 && tw > 150) { cols = 1; rows = n; }   /* a few long texts: one column reads better */
+    int grid_w = cols * (bw + GP_GAP) - GP_GAP;
+    int grid_h = rows * (GP_BTN_H + GP_GAP) - GP_GAP;
+    int view_h = grid_h > avail_h ? avail_h : grid_h;
+    int card_w = grid_w + 2 * GP_PAD;
+    if (card_w < 300) card_w = 300;
+
+    gp_ov = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(gp_ov, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(gp_ov, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(gp_ov, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(gp_ov, 0, 0);
+    lv_obj_set_style_radius(gp_ov, 0, 0);
+    lv_obj_set_style_pad_all(gp_ov, 0, 0);
+    lv_obj_remove_flag(gp_ov, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(gp_ov, gp_cancel_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *card = lv_obj_create(gp_ov);
+    lv_obj_set_size(card, card_w, view_h + 44 + 2 * GP_PAD);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, COL_PANEL, 0);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_radius(card, 10, 0);
+    lv_obj_set_style_pad_all(card, GP_PAD, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *tl = lv_label_create(card);
+    lv_label_set_text(tl, title && title[0] ? title : "Select");
+    lv_obj_set_style_text_color(tl, COL_TEXT, 0);
+    lv_obj_set_width(tl, card_w - 2 * GP_PAD - 50);
+    lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(tl, 2, 8);
+
+    lv_obj_t *cx = lv_button_create(card);
+    lv_obj_set_size(cx, 44, 36);
+    lv_obj_align(cx, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_set_style_bg_color(cx, COL_BG, 0);
+    lv_obj_set_style_border_color(cx, COL_BORDER, 0);
+    lv_obj_set_style_border_width(cx, 1, 0);
+    lv_obj_set_style_shadow_width(cx, 0, 0);
+    lv_obj_add_event_cb(cx, gp_cancel_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *cxl = lv_label_create(cx);
+    lv_label_set_text(cxl, LV_SYMBOL_CLOSE);
+    lv_obj_set_style_text_color(cxl, COL_TEXT, 0);
+    lv_obj_center(cxl);
+
+    lv_obj_t *grid = lv_obj_create(card);
+    lv_obj_remove_style_all(grid);
+    lv_obj_set_size(grid, grid_w, view_h);
+    lv_obj_align(grid, LV_ALIGN_TOP_MID, 0, 44);
+    if (grid_h <= avail_h) lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+    else                   lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+
+    for (int i = 0; i < n; i++) {
+        lv_obj_t *b = lv_button_create(grid);
+        lv_obj_set_size(b, bw, GP_BTN_H);
+        lv_obj_set_pos(b, (i % cols) * (bw + GP_GAP), (i / cols) * (GP_BTN_H + GP_GAP));
+        lv_obj_set_style_radius(b, 6, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_border_color(b, i == sel ? COL_ACCENT : COL_BORDER, 0);
+        lv_obj_set_style_bg_color(b, i == sel ? COL_ACCENT : COL_BG, 0);
+        lv_obj_add_event_cb(b, gp_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *l = lv_label_create(b);
+        lv_label_set_text(l, item[i]);
+        lv_obj_set_style_text_color(l, i == sel ? COL_BG : COL_TEXT, 0);
+        lv_obj_set_width(l, bw - 10);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(l);
+        if (i == sel && grid_h > avail_h) lv_obj_scroll_to_view(b, LV_ANIM_OFF);
+    }
+}
+
+/* name of the setting a dropdown belongs to: given with gp_title(), else
+ * the label of its form row */
+static void gp_title(lv_obj_t *dd, const char *title)
+{
+    lv_obj_set_user_data(dd, (void *)title);        /* a string constant */
+}
+static const char *gp_title_for(lv_obj_t *dd)
+{
+    const char *given = (const char *)lv_obj_get_user_data(dd);
+    if (given) return given;
+    lv_obj_t *par = lv_obj_get_parent(dd);
+    if (!par || lv_obj_get_height(par) > 70) return "Select";
+    uint32_t cn = lv_obj_get_child_count(par);
+    for (uint32_t i = 0; i < cn; i++) {
+        lv_obj_t *c = lv_obj_get_child(par, (int32_t)i);
+        if (lv_obj_check_type(c, &lv_label_class)) {
+            const char *t = lv_label_get_text(c);
+            if (t && t[0]) return t;
+        }
+    }
+    return "Select";
+}
+
+/* the dropdown has just opened its own list: shut it, show the grid */
+static void gp_dd_ready_cb(lv_event_t *e)
+{
+    lv_obj_t *dd = lv_event_get_target(e);
+    lv_dropdown_close(dd);
+    gp_open(gp_title_for(dd), lv_dropdown_get_options(dd),
+            lv_dropdown_get_text(dd) ? -1 : (int)lv_dropdown_get_selected(dd));
+    gp_dd = dd;
+}
+
+static void gp_dd_delete_cb(lv_event_t *e)
+{
+    if (gp_dd == lv_event_get_target(e)) gp_close();    /* its page went away */
+}
+
+static void gp_attach(lv_obj_t *dd)
+{
+    lv_obj_add_event_cb(dd, gp_dd_ready_cb,  LV_EVENT_READY,  NULL);
+    lv_obj_add_event_cb(dd, gp_dd_delete_cb, LV_EVENT_DELETE, NULL);
+}
+
+static lv_obj_t *gp_dropdown_create(lv_obj_t *parent)
+{
+    lv_obj_t *dd = lv_dropdown_create(parent);
+    gp_attach(dd);
+    return dd;
+}
+#define lv_dropdown_create(p) gp_dropdown_create(p)
+
+/* test hooks (PR40_SCRIPT): "ddopen K" opens the K-th list of the screen
+ * (0 = first), "pick N" taps choice N of the open grid, "pickx" closes it */
+static int gp_dbg_k;
+static lv_obj_t *gp_dbg_find(lv_obj_t *o)
+{
+    if (lv_obj_check_type(o, &lv_dropdown_class) &&
+        !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) && gp_dbg_k-- == 0) return o;
+    uint32_t cn = lv_obj_get_child_count(o);
+    for (uint32_t i = 0; i < cn; i++) {
+        lv_obj_t *r = gp_dbg_find(lv_obj_get_child(o, (int32_t)i));
+        if (r) return r;
+    }
+    return NULL;
+}
+static int gp_debug(const char *cmd)
+{
+    int k;
+    if (sscanf(cmd, "ddopen %d", &k) == 1) {
+        gp_dbg_k = k;
+        lv_obj_t *dd = gp_dbg_find(lv_layer_top());
+        if (!dd) dd = gp_dbg_find(lv_screen_active());
+        if (dd) lv_dropdown_open(dd);
+        else    { printf("ddopen %d: no such list\n", k); fflush(stdout); }
+        return 1;
+    }
+    if (sscanf(cmd, "pick %d", &k) == 1) { if (gp_ov) gp_pick(k); return 1; }
+    if (!strcmp(cmd, "pickx"))           { gp_close(); return 1; }
+    return 0;
+}
+
 static lv_obj_t *form_dd(lv_obj_t *row, const char *opts, int sel)
 {
     lv_obj_t *dd = lv_dropdown_create(row);
@@ -1224,6 +1477,7 @@ static void build_wifi_form(void)
     lv_obj_t *row = form_row("Available networks");
     dd_ssids = form_dd(row, "Tap Scan to search", 0);
     lv_obj_set_width(dd_ssids, 280);
+    lv_obj_add_flag(dd_ssids, GP_NOTIFY_SAME);
     lv_obj_add_event_cb(dd_ssids, ssid_pick_cb, LV_EVENT_VALUE_CHANGED,
                         NULL);
     btn_scan = lv_button_create(row);
@@ -1713,13 +1967,59 @@ static void quick_day_cb(lv_event_t *e)
 
 /* ---- calendar + time picker dialog ---- */
 
-static lv_obj_t *pk_ov, *pk_cal, *pk_h, *pk_m;
+static lv_obj_t *pk_ov, *pk_cal, *pk_hl, *pk_ml;   /* hour / minute value labels */
+static int pk_hour, pk_min;     /* the time being set; minutes in steps of 5 */
+static const char *pk_hours =
+    "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n"
+    "12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23";
+static const char *pk_mins =
+    "00\n05\n10\n15\n20\n25\n30\n35\n40\n45\n50\n55";
 static lv_calendar_date_t pk_date;
 static int pk_target;   /* 0 = start, 1 = end */
 
 static void pk_close(void)
 {
     if (pk_ov) { lv_obj_delete(pk_ov); pk_ov = NULL; }
+}
+
+static void pk_time_show(void)
+{
+    if (!pk_ov) return;
+    lv_label_set_text_fmt(pk_hl, "%02d", pk_hour);
+    lv_label_set_text_fmt(pk_ml, "%02d", pk_min);
+}
+static void pk_hour_done(int sel) { pk_hour = sel;     pk_time_show(); }
+static void pk_min_done(int sel)  { pk_min  = sel * 5; pk_time_show(); }
+static void pk_hour_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    gp_open("Hour", pk_hours, pk_hour);
+    gp_done = pk_hour_done;
+}
+static void pk_min_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    gp_open("Minute", pk_mins, pk_min / 5);
+    gp_done = pk_min_done;
+}
+
+/* one value button of the time: shows the number, a tap opens its grid */
+static lv_obj_t *pk_time_btn(lv_obj_t *dlg, int x, lv_event_cb_t cb)
+{
+    lv_obj_t *b = lv_button_create(dlg);
+    lv_obj_set_size(b, 62, 60);
+    lv_obj_set_pos(b, x, 22);
+    lv_obj_set_style_bg_color(b, COL_BG, 0);
+    lv_obj_set_style_border_color(b, COL_BORDER, 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l = lv_label_create(b);
+    lv_obj_set_style_text_color(l, COL_TEXT, 0);
+    lv_obj_set_style_text_font(l, &font_units_28, 0);
+    lv_obj_center(l);
+    return l;
 }
 
 static void pk_cancel_cb(lv_event_t *e)
@@ -1745,8 +2045,8 @@ static void pk_ok_cb(lv_event_t *e)
     tm.tm_year = pk_date.year - 1900;
     tm.tm_mon  = pk_date.month - 1;
     tm.tm_mday = pk_date.day;
-    tm.tm_hour = (int)lv_roller_get_selected(pk_h);
-    tm.tm_min  = (int)lv_roller_get_selected(pk_m);
+    tm.tm_hour = pk_hour;
+    tm.tm_min  = pk_min;
     tm.tm_isdst = -1;
     time_t t = mktime(&tm);
 
@@ -1758,12 +2058,6 @@ static void pk_ok_cb(lv_event_t *e)
 
 static void pk_open(int target)
 {
-    static const char *hours =
-        "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n"
-        "12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23";
-    static const char *mins =
-        "00\n05\n10\n15\n20\n25\n30\n35\n40\n45\n50\n55";
-
     pk_target = target;
     time_t cur = target == 0 ? exp_t0 : exp_t1;
     struct tm tm = loc_tm(cur);
@@ -1790,7 +2084,13 @@ static void pk_open(int target)
     lv_obj_set_size(pk_cal, 340, 340);
     lv_obj_set_pos(pk_cal, 0, 0);
     /* tap the year / month to select directly (mobile style) */
-    lv_calendar_header_dropdown_create(pk_cal);
+    lv_obj_t *chd = lv_calendar_header_dropdown_create(pk_cal);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(chd); i++) {   /* year, month */
+        lv_obj_t *c = lv_obj_get_child(chd, (int32_t)i);
+        if (!lv_obj_check_type(c, &lv_dropdown_class)) continue;
+        gp_attach(c);
+        gp_title(c, i == 0 ? "Year" : "Month");
+    }
     lv_calendar_header_dropdown_set_year_list(pk_cal,
         "2027\n2026\n2025\n2024");
     lv_calendar_set_today_date(pk_cal, (uint32_t)(tm.tm_year + 1900),
@@ -1804,19 +2104,14 @@ static void pk_open(int target)
     lv_calendar_set_highlighted_dates(pk_cal, &pk_date, 1);
     lv_obj_add_event_cb(pk_cal, pk_cal_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* time rollers */
+    /* time: two value buttons, each opens its grid */
     lv_obj_t *lh = lv_label_create(dlg);
     lv_label_set_text(lh, "Hour");
     lv_obj_set_style_text_font(lh, &font_units_12, 0);
     lv_obj_set_style_text_color(lh, COL_MUTED, 0);
     lv_obj_set_pos(lh, 366, 0);
 
-    pk_h = lv_roller_create(dlg);
-    lv_roller_set_options(pk_h, hours, LV_ROLLER_MODE_NORMAL);
-    lv_roller_set_visible_row_count(pk_h, 4);
-    lv_obj_set_width(pk_h, 62);
-    lv_obj_set_pos(pk_h, 362, 22);
-    lv_roller_set_selected(pk_h, (uint32_t)tm.tm_hour, LV_ANIM_OFF);
+    pk_hl = pk_time_btn(dlg, 362, pk_hour_cb);
 
     lv_obj_t *lm = lv_label_create(dlg);
     lv_label_set_text(lm, "Min");
@@ -1824,12 +2119,10 @@ static void pk_open(int target)
     lv_obj_set_style_text_color(lm, COL_MUTED, 0);
     lv_obj_set_pos(lm, 438, 0);
 
-    pk_m = lv_roller_create(dlg);
-    lv_roller_set_options(pk_m, mins, LV_ROLLER_MODE_NORMAL);
-    lv_roller_set_visible_row_count(pk_m, 4);
-    lv_obj_set_width(pk_m, 62);
-    lv_obj_set_pos(pk_m, 434, 22);
-    lv_roller_set_selected(pk_m, (uint32_t)(tm.tm_min / 5), LV_ANIM_OFF);
+    pk_ml = pk_time_btn(dlg, 434, pk_min_cb);
+    pk_hour = tm.tm_hour;
+    pk_min  = tm.tm_min / 5 * 5;
+    pk_time_show();
 
     /* OK / Cancel */
     lv_obj_t *ok = lv_button_create(dlg);
@@ -3072,8 +3365,10 @@ static void build_cal_form(void)
     /* ---- left: what to calibrate and the steps ---- */
     cal_lbl(0, 12, "Card");
     dd_calcard = cal_dd(44, 0, 70, cards_opt, cal_card_cb);
+    gp_title(dd_calcard, "Card");
     cal_lbl(128, 12, "Input type");
     dd_caltype = cal_dd(208, 0, 164, "-", cal_type_cb);
+    gp_title(dd_caltype, "Input type");
 
     btn_cal2 = cal_btn(0, 54, 182, "2-point calibration", cal_start_cb, CAL_TWO);
     btn_cal1 = cal_btn(190, 54, 182, "1-point trim", cal_start_cb, CAL_TRIM);
@@ -3420,6 +3715,7 @@ static void build_colors_form(void)
     lv_obj_set_pos(ml, 0, 12);
 
     dd_cmode = lv_dropdown_create(panel);
+    gp_title(dd_cmode, "Colour mode");
     lv_dropdown_set_options(dd_cmode,
                             "Multi-colour per channel\nSingle colour");
     lv_dropdown_set_selected(dd_cmode, (uint32_t)g_cfg.color_mode);
@@ -4255,6 +4551,7 @@ static void build_login(void)
                         login_n = 1; }
 
     login_dd = lv_dropdown_create(box);
+    gp_title(login_dd, "User");
     lv_dropdown_set_options(login_dd, opts);
     lv_obj_set_size(login_dd, 200, 40);
     lv_obj_align(login_dd, LV_ALIGN_TOP_MID, 0, 28);
@@ -5029,6 +5326,10 @@ void scr_menu_debug(const char *cmd)
     int   n, t;
     char  buf[16];
 
+    if (gp_debug(cmd)) return;
+    if (!strcmp(cmd, "pkopen")) { pk_open(0);       return; }   /* date / time dialog */
+    if (!strcmp(cmd, "pkhour")) { pk_hour_cb(NULL); return; }
+    if (!strcmp(cmd, "pkmin"))  { pk_min_cb(NULL);  return; }
     if (!strcmp(cmd, "cal")) {
         page_open(svc_icons[S_CAL], svc_names[S_CAL], 1);
         build_cal_form();
