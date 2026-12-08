@@ -110,6 +110,7 @@ void scr_menu_refresh(void);
 #ifdef RECORDER_SIM
 /* PC simulator only: scripted UI checks (see PR40_SCRIPT in main.c) */
 void ui_debug_view(int id);
+void ui_debug_header(const char *cmd);   /* test hooks for the top bar: hdralarm N, hdrall 1, hdrdump */
 void scr_menu_debug(const char *cmd);
 #endif
 

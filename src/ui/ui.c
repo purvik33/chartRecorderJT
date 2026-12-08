@@ -534,6 +534,48 @@ static int eth_present(void)      /* 1 = eth0 cable has link */
 static int eth_present(void) { return 0; }
 #endif
 
+/* Status icons of the top bar, placed right to left from the Card link
+ * symbol: alarm bell (+ count), WiFi, USB, Ethernet. The bell label is as
+ * wide as its text, so this runs again whenever the count changes: the
+ * number then pushes the icons on its left instead of covering the symbol
+ * on its right. */
+static void hdr_icons_place(void)
+{
+    lv_obj_align_to(lbl_alarm, rs_ic,     LV_ALIGN_OUT_LEFT_MID, -16, 0);
+    lv_obj_align_to(lbl_wifi,  lbl_alarm, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+    lv_obj_align_to(lbl_usb,   lbl_wifi,  LV_ALIGN_OUT_LEFT_MID, -12, 0);
+    lv_obj_align_to(eth_ic,    lbl_usb,   LV_ALIGN_OUT_LEFT_MID, -10, 0);
+}
+
+/* test hooks (PR40_SCRIPT): "hdralarm N" shows N as the alarm count (-1 =
+ * real), "hdrall 1" shows every status icon, "hdrdump" prints where each
+ * item of the bar sits and the smallest gap between neighbours */
+static int dbg_alarm_n = -1;
+static int dbg_hdr_all;
+static lv_obj_t *hdr_next;      /* the group "next" button: left limit of the icons */
+void ui_debug_header(const char *cmd)
+{
+    int n;
+    if (sscanf(cmd, "hdralarm %d", &n) == 1) { dbg_alarm_n = n; return; }
+    if (sscanf(cmd, "hdrall %d", &n) == 1)   { dbg_hdr_all = n; return; }
+    if (strcmp(cmd, "hdrdump")) return;
+    lv_obj_t *o[] = { hdr_next, eth_ic, lbl_usb, lbl_wifi, lbl_alarm, rs_ic, lbl_clock };
+    const char *nm[] = { "next", "eth", "usb", "wifi", "alarm", "link", "clock" };
+    int min_gap = 9999, prev_x2 = 0;
+    printf("HDR");
+    for (int i = 0; i < 7; i++) {
+        lv_area_t a;
+        lv_obj_update_layout(o[i]);
+        lv_obj_get_coords(o[i], &a);
+        int hid = lv_obj_has_flag(o[i], LV_OBJ_FLAG_HIDDEN);
+        printf("  %s%s %d-%d", nm[i], hid ? "(hidden)" : "", (int)a.x1, (int)a.x2);
+        if (i > 0 && a.x1 - prev_x2 - 1 < min_gap) min_gap = a.x1 - prev_x2 - 1;
+        prev_x2 = a.x2;
+    }
+    printf("  | smallest gap %d px%s\n", min_gap, min_gap < 4 ? "  OVERLAP" : "");
+    fflush(stdout);
+}
+
 static void refresh_timer_cb(lv_timer_t *t)
 {
     LV_UNUSED(t);
@@ -555,12 +597,17 @@ static void refresh_timer_cb(lv_timer_t *t)
 
     int act   = alarm_active_count();
     int unack = alarm_unacked_count();
+    if (dbg_alarm_n >= 0) { act = dbg_alarm_n; unack = 0; }
     if (act > 0 || unack > 0) {
-        ui_lblf(lbl_alarm, LV_SYMBOL_BELL " %d",
-                              act > 0 ? act : unack);
+        /* the bell grows by its count: put the row back in place, or the
+         * number runs into the Card link symbol on its right */
+        if (ui_lblf(lbl_alarm, LV_SYMBOL_BELL " %d",
+                              act > 0 ? act : unack))
+            hdr_icons_place();
         ui_text_color(lbl_alarm, COL_ALARM_TXT);
     } else {
-        ui_lbl(lbl_alarm, LV_SYMBOL_BELL);
+        if (ui_lbl(lbl_alarm, LV_SYMBOL_BELL))
+            hdr_icons_place();
         ui_text_color(lbl_alarm, COL_MUTED);
     }
 
@@ -574,10 +621,10 @@ static void refresh_timer_cb(lv_timer_t *t)
     wifi_icon_update();
 
     { char u[128];
-      if (usb_present(u, sizeof u)) ui_hidden(lbl_usb, 0);
+      if (usb_present(u, sizeof u) || dbg_hdr_all) ui_hidden(lbl_usb, 0);
       else                       ui_hidden(lbl_usb, 1); }
 
-    if (eth_present()) ui_hidden(eth_ic, 0);
+    if (eth_present() || dbg_hdr_all) ui_hidden(eth_ic, 0);
     else               ui_hidden(eth_ic, 1);
 
     switch (cur_view) {
@@ -646,6 +693,7 @@ static void build_root(void)
     lv_obj_align_to(lbl_group, btn_prev, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
 
     lv_obj_t *btn_next = lv_button_create(bar);
+    hdr_next = btn_next;
     lv_obj_set_size(btn_next, 36, 30);
     lv_obj_align_to(btn_next, lbl_group, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
     lv_obj_set_style_bg_color(btn_next, COL_BG, 0);
@@ -717,6 +765,7 @@ static void build_root(void)
         }
     }
     lv_obj_add_flag(eth_ic, LV_OBJ_FLAG_HIDDEN);
+    hdr_icons_place();
 
     /* ---- content ------------------------------------------------------ */
     content = flat_container(scr);

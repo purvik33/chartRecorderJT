@@ -153,6 +153,7 @@ static void script_tick(lv_timer_t *t)
     int vn;
     if (!strcmp(cmd, "menu"))              ui_debug_view(VIEW_MENU);
     else if (sscanf(cmd, "view %d", &vn) == 1) ui_debug_view(vn);
+    else if (!strncmp(cmd, "hdr", 3))     ui_debug_header(cmd);
     else if (!strcmp(cmd, "perf")) {       /* UI loop cost since last "perf" */
         printf("PERF loops %lu  avg %.2f ms  max %.2f ms\n", perf_n,
                perf_n ? perf_sum / (double)perf_n : 0.0, perf_max);
