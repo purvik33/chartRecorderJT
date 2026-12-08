@@ -819,6 +819,14 @@ void *comm_modbus_thread(void *arg)
 
         uint32_t cycle_start = now_ms();
 
+        /* channels of cards that are no longer fitted ("Cards fitted"
+         * lowered) are not polled: show and store them as SKIP instead of
+         * freezing at their last value / status */
+        data_lock();
+        for (int i = g_cfg.cards * CH_PER_GROUP; i < CH_TOTAL; i++)
+            if (i >= 0) g_ch[i].status = CH_SKIP;
+        data_unlock();
+
         for (int card = 0; card < g_cfg.cards; card++) {
             uint16_t regs[16];
             int slave = g_cfg.slave_base + card;
