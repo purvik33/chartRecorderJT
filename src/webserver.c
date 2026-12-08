@@ -956,6 +956,12 @@ static int req_days(const char *path, char days[][11], int max, char *err, size_
         }
         memcpy(days[nd++], ds, 11);
     }
+    /* a date that does not exist (2026-02-31) is moved on by mktime: the
+     * first day must be the day that was asked for */
+    if (nd == 0 || strcmp(days[0], f) != 0) {
+        snprintf(err, errn, "bad date range");
+        return -1;
+    }
     return nd;
 }
 
@@ -1064,7 +1070,9 @@ static void jb_str(jbuf_t *j, const char *s)
 }
 static void jb_num(jbuf_t *j, float v)
 {
-    if (isfinite(v)) jb(j, "%.4g", (double)v);
+    /* full float precision: %.4g turned 1234.5 into 1235 and 12345 into
+     * 1.234e+04 in the report */
+    if (isfinite(v)) jb(j, "%.7g", (double)v);
     else jb(j, "null");
 }
 
@@ -1162,10 +1170,14 @@ static pthread_mutex_t hv_mx = PTHREAD_MUTEX_INITIALIZER;
 static int hv_busy;
 #define HV_MAX 3
 
+static void test_email_send(wsock_t s);
+
 static void *heavy_thread(void *arg)
 {
     heavy_t *h = (heavy_t *)arg;
-    if (!strncmp(h->path, "/logs/", 6))
+    if (!strcmp(h->path, "/api/settings/test-email"))
+        test_email_send(h->s);
+    else if (!strncmp(h->path, "/logs/", 6))
         api_log(h->s, h->path + 6, h->req);
     else if (!strncmp(h->path, "/api/export.csv", 15))
         api_export_csv(h->s, h->path);
@@ -1216,6 +1228,18 @@ static int heavy_start(wsock_t c, const char *path, const char *req)
 #define SETSTR(dst,src) do{ strncpy((dst),(src),sizeof(dst)-1); (dst)[sizeof(dst)-1]=0; }while(0)
 static int clampi(int x,int lo,int hi){ return x<lo?lo:(x>hi?hi:x); }
 
+/* JSON-escaped copy of a setting for api_config_get (web thread only;
+ * 8 rotating buffers = up to 8 uses in one call). A '"' typed into an
+ * address field must not break the whole settings page. */
+static const char *jz(const char *x)
+{
+    static char b[8][80];
+    static int n;
+    char *p = b[(n++) & 7];
+    jesc(p, (int)sizeof(b[0]), x);
+    return p;
+}
+
 /* GET /api/config - full configuration as JSON (passwords never sent) */
 static void api_config_get(wsock_t s, const char *req)
 {
@@ -1243,13 +1267,13 @@ static void api_config_get(wsock_t s, const char *req)
     AP("\"net\":{\"tcp_enable\":%d,\"tcp_port\":%d,\"tcp_unit\":%d,\"dhcp\":%d,"
        "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\",\"dns\":\"%s\"},",
        g_cfg.tcp_enable, g_cfg.tcp_port, g_cfg.tcp_unit, g_cfg.net_dhcp,
-       g_cfg.net_ip, g_cfg.net_mask, g_cfg.net_gw, g_cfg.net_dns);
+       jz(g_cfg.net_ip), jz(g_cfg.net_mask), jz(g_cfg.net_gw), jz(g_cfg.net_dns));
     AP("\"wifi\":{\"enable\":%d,\"ssid\":\"%s\",\"haspass\":%d,\"dhcp\":%d,"
        "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\"},",
        g_cfg.wifi_enable, ssid, g_cfg.wifi_pass[0] ? 1 : 0, g_cfg.wifi_dhcp,
-       g_cfg.wifi_ip, g_cfg.wifi_mask, g_cfg.wifi_gw);
+       jz(g_cfg.wifi_ip), jz(g_cfg.wifi_mask), jz(g_cfg.wifi_gw));
     AP("\"web\":{\"enable\":%d,\"port\":%d,\"auth\":%d,\"user\":\"%s\"},",
-       g_cfg.web_enable, g_cfg.web_port, g_cfg.web_auth, g_cfg.web_user);
+       g_cfg.web_enable, g_cfg.web_port, g_cfg.web_auth, jz(g_cfg.web_user));
     AP("\"cfr\":{\"enable\":%d,\"esign\":%d,\"expiry\":%d},",
        g_cfg.cfr_enable, g_cfg.esign_enable, g_cfg.pin_expiry_days);
     {
@@ -1351,8 +1375,6 @@ static void cfg_set(const char *k, const char *v)
         (!strcmp(k, "baud") || !strcmp(k, "port") || !strcmp(k, "cards") ||
          !strcmp(k, "slave_base") || !strcmp(k, "source")))
         return;
-    if (!strncmp(k, "net_", 4))  g_net_dirty  = 1;
-    if (!strncmp(k, "wifi_", 5)) g_wifi_dirty = 1;
     if (0) {}
     /* logging */
     else if (!strcmp(k, "store_interval")) g_cfg.store_interval = clampi(atoi(v), 1, 3600);
@@ -1506,6 +1528,20 @@ static void api_config_post(wsock_t s, const char *req)
 
     int n = 0;
     g_net_dirty = g_wifi_dirty = 0;
+    /* the page sends every network field on Save: compare afterwards so a
+     * link is only restarted when its own settings really changed */
+    char nb[4][sizeof(g_cfg.net_ip)];
+    char wb[5][sizeof(g_cfg.wifi_pass)];
+    int nd0 = g_cfg.net_dhcp, we0 = g_cfg.wifi_enable, wd0 = g_cfg.wifi_dhcp;
+    snprintf(nb[0], sizeof(nb[0]), "%s", g_cfg.net_ip);
+    snprintf(nb[1], sizeof(nb[1]), "%s", g_cfg.net_mask);
+    snprintf(nb[2], sizeof(nb[2]), "%s", g_cfg.net_gw);
+    snprintf(nb[3], sizeof(nb[3]), "%s", g_cfg.net_dns);
+    snprintf(wb[0], sizeof(wb[0]), "%s", g_cfg.wifi_ssid);
+    snprintf(wb[1], sizeof(wb[1]), "%s", g_cfg.wifi_pass);
+    snprintf(wb[2], sizeof(wb[2]), "%s", g_cfg.wifi_ip);
+    snprintf(wb[3], sizeof(wb[3]), "%s", g_cfg.wifi_mask);
+    snprintf(wb[4], sizeof(wb[4]), "%s", g_cfg.wifi_gw);
     for (const char *p = body; p && *p; ) {
         const char *amp = strchr(p, '&');
         const char *eq  = strchr(p, '=');
@@ -1522,6 +1558,13 @@ static void api_config_post(wsock_t s, const char *req)
         }
         p = amp ? amp + 1 : NULL;
     }
+    g_net_dirty = nd0 != g_cfg.net_dhcp ||
+                  strcmp(nb[0], g_cfg.net_ip) || strcmp(nb[1], g_cfg.net_mask) ||
+                  strcmp(nb[2], g_cfg.net_gw) || strcmp(nb[3], g_cfg.net_dns);
+    g_wifi_dirty = we0 != g_cfg.wifi_enable || wd0 != g_cfg.wifi_dhcp ||
+                   strcmp(wb[0], g_cfg.wifi_ssid) || strcmp(wb[1], g_cfg.wifi_pass) ||
+                   strcmp(wb[2], g_cfg.wifi_ip) || strcmp(wb[3], g_cfg.wifi_mask) ||
+                   strcmp(wb[4], g_cfg.wifi_gw);
     config_save();
     ss->set_exp = now + SET_TTL;   /* slide the unlock window on activity */
     event_log("CONFIG", "Web: %d setting%s updated by %s", n, n == 1 ? "" : "s",
@@ -1608,13 +1651,25 @@ static void api_lock(wsock_t s, const char *req)
 
 /* POST /api/settings/test-email - send a test message with the saved SMTP
  * settings (needs an unlocked settings session) */
-static void api_test_email(wsock_t s, const char *req)
+/* 1 = handled here (socket still ours), 0 = a worker owns the socket */
+static int api_test_email(wsock_t s, const char *req)
 {
     sess_t *ss = sess_find(req);
     if (!ss || ss->set_exp < time(NULL)) {
         http_403(s, "{\"ok\":false,\"need\":\"unlock\"}");
-        return;
+        return 1;
     }
+    /* the SMTP exchange can take up to a minute: in a worker, so the
+     * dashboard and the other web users are not frozen meanwhile */
+    if (heavy_start(s, "/api/settings/test-email", req) == 0) return 0;
+    http_send(s, "503 Service Unavailable", "application/json",
+              "{\"ok\":false,\"err\":\"Busy - try again\"}",
+              strlen("{\"ok\":false,\"err\":\"Busy - try again\"}"));
+    return 1;
+}
+
+static void test_email_send(wsock_t s)
+{
     int rc = email_send_test();
     if (rc == 0) {
         http_send(s, "200 OK", "application/json", "{\"ok\":true}", 11);
@@ -1874,8 +1929,9 @@ static void handle_client(wsock_t c)
         api_unlock(c, req);
     else if (!strcmp(path, "/api/settings/factory-unlock"))
         api_factory_unlock(c, req);
-    else if (!strcmp(path, "/api/settings/test-email"))
-        api_test_email(c, req);
+    else if (!strcmp(path, "/api/settings/test-email")) {
+        if (!api_test_email(c, req)) { served++; return; }
+    }
     else if (!strcmp(path, "/api/settings/lock"))
         api_lock(c, req);
     else if (!strcmp(path, "/api/config")) {

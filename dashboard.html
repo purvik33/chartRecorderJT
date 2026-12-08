@@ -912,14 +912,17 @@ async function loadTrend(force){
   const tpv=TP.map(p=>p.v);let lo=arrMin(tpv),hi=arrMax(tpv);
   if(TP[0].mn!==undefined){lo=arrMin(TP.map(p=>p.mn!==undefined?p.mn:p.v));
     hi=arrMax(TP.map(p=>p.mx!==undefined?p.mx:p.v));}
+  /* a flat line still needs some height on the chart - but the Min / Max
+     shown are the real ones */
+  const sMin=lo,sMax=hi;
   if(hi-lo<1e-6){lo-=1;hi+=1;}
   const pad=(hi-lo)*0.08;tpl=lo-pad;tph=hi+pad;
   const avg=TP.reduce((a,p)=>a+p.v,0)/TP.length;
   $("trend-stats").innerHTML=
     `<span>CH${i+1} <b>${tpTag}</b></span>`+
     `<span>${c.src?"Minutes (1-min avg)":"Samples"} <b>${TP.length}</b></span>`+
-    `<span>Min <b>${fx(lo,tpDec)}</b></span>`+
-    `<span>Max <b>${fx(hi,tpDec)}</b></span>`+
+    `<span>Min <b>${fx(sMin,tpDec)}</b></span>`+
+    `<span>Max <b>${fx(sMax,tpDec)}</b></span>`+
     `<span>Avg <b>${fx(avg,tpDec)}</b> ${tpu}</span>`;
   drawTrend(null);
 }
@@ -1801,8 +1804,13 @@ async function saveCfg(){
    DATA — download logged CSV by date range (like the logger export)
    ============================================================ */
 let dayList=null;   // sorted YYYY-MM-DD strings that have process data
+let dayListT=0;     // when it was fetched
 async function ensureDays(){
-  if(!dayList){
+  /* fetched again after midnight (today missing, at most once a minute) and
+     every 10 minutes, so a page left open overnight offers the new day */
+  const age=Date.now()-dayListT;
+  if(!dayList||(age>60000&&!dayList.includes(today()))||age>600000){
+    dayListT=Date.now();
     try{const r=await fetch("/api/days");dayList=r.ok?await r.json():[];}
     catch(e){dayList=[];}
     dayList.sort();
