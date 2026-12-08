@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#ifndef _WIN32
+#include <unistd.h>
+#include <fcntl.h>
+#endif
 
 void dd_raw_path(char *out, size_t n, const char *day)
 {
@@ -443,8 +447,21 @@ int dd_sum_rebuild(const char *day, time_t before)
     }
     fclose(in);
     int bad = fflush(out) != 0 || ferror(out);
+#ifndef _WIN32
+    if (!bad && fsync(fileno(out)) != 0) bad = 1;   /* on the card first */
+#endif
     if (fclose(out) != 0) bad = 1;
     if (bad || !header) { remove(tmp); return bad ? -1 : 0; }
-    remove(sum);
-    return rename(tmp, sum) == 0 ? 0 : -1;
+#ifdef _WIN32
+    remove(sum);        /* Windows rename does not replace */
+#endif
+    /* one rename: a power cut leaves either the old or the new summary */
+    if (rename(tmp, sum) != 0) return -1;
+#ifndef _WIN32
+    {
+        int dfd = open("logs", O_RDONLY);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+    }
+#endif
+    return 0;
 }

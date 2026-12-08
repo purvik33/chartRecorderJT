@@ -149,6 +149,8 @@ static FILE *open_append(const char *path, int *is_new)
     return f;
 }
 
+static int sum_gap;   /* a minute could not be added: rebuild before the next */
+
 static void sum_flush(void)
 {
     if (!sum_have) return;
@@ -158,9 +160,14 @@ static void sum_flush(void)
     char day[11], path[64];
     dd_day_str(row.t, day);
     dd_sum_path(path, sizeof(path), day);
+    if (sum_gap) {
+        /* derived data: the record file is the record - rebuild the day's
+         * summary from it up to this minute so the missed minutes return */
+        if (dd_sum_rebuild(day, sum_acc.minute) == 0) sum_gap = 0;
+    }
     int is_new;
     FILE *f = open_append(path, &is_new);
-    if (!f) return;            /* derived data: the record file is the record */
+    if (!f) { sum_gap = 1; return; }
     if (is_new) dd_sum_header(f, (const char (*)[12])sum_tags, CH_TOTAL);
     dd_sum_row(f, &row, CH_TOTAL);
     file_durable(f);
@@ -613,7 +620,11 @@ void logger_init(void)
         dd_day_str(now, day);
         dd_sum_path(sp, sizeof(sp), day);
         dd_raw_path(rp, sizeof(rp), day);
-        if (dd_file_size(sp) < 0 && dd_file_size(rp) > 0)
+        /* ...or after a power cut: the minute in progress never reached
+         * the summary - rebuild it when the record file goes further */
+        time_t rl = file_last_stamp(rp), sl = file_last_stamp(sp);
+        if (dd_file_size(rp) > 0 &&
+            (dd_file_size(sp) < 0 || (rl && rl - rl % 60 > sl)))
             dd_sum_rebuild(day, now - tmv.tm_sec);
     }
     atexit(logger_atexit);

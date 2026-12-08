@@ -308,7 +308,8 @@ int export_events_range(time_t t0, time_t t1, char *msg, size_t msglen)
     char days[DD_MAX_DAYS + 3][11];
     int nd = range_days(t0, t1, days, DD_MAX_DAYS + 3);
     int rows = 0, header_done = 0, bad = 0;
-    char line[300];
+    static char line[4096];   /* one export job at a time; an event row with
+                                 a long description + hash exceeds 300 */
 
     for (int di = 0; di < nd && !bad; di++) {
         if (job_cancel) break;
@@ -405,6 +406,23 @@ static const int rc_pal[8][3] = {
     { 93,202,165},{133,183,235},{240,153,123},{237,147,177},
     {250,199,117},{175,169,236},{151,196, 89},{240,149,149}
 };
+
+/* The e-signature belongs to the user who STARTED the report. The PDF is
+ * built in the background; by the time the signature block is drawn that
+ * user may have left the Menu (signed out) or someone else may have signed
+ * in - so it is captured when the job starts. */
+static char sig_name[40];
+static int  sig_role = -1, sig_have;
+
+static void sig_capture(void)
+{
+    sig_have = 0;
+    if (cfr_on() && g_cfg.esign_enable && cfr_logged_idx() >= 0) {
+        snprintf(sig_name, sizeof(sig_name), "%s", cfr_user_name());
+        sig_role = cfr_role();
+        sig_have = 1;
+    }
+}
 
 static void rc_fmt(float v, int dec, char *out, int n)
 {
@@ -667,10 +685,11 @@ int export_report_pdf(time_t t0, time_t t1, char *msg, size_t msglen)
     /* in 21 CFR mode the logged-in operator's electronic signature (User
      * ID authenticated at login) is executed onto the "Prepared" row */
     const char *signer = NULL, *srole = "";
-    if (cfr_on() && g_cfg.esign_enable && cfr_logged_idx() >= 0) {
+    if (!job_running) sig_capture();     /* called directly, not as a job */
+    if (sig_have) {
         static const char *rt[] = { "Operator","Supervisor","Admin","Super admin" };
-        int r = cfr_role();
-        signer = cfr_user_name();
+        int r = sig_role;
+        signer = sig_name;
         srole  = (r >= 0 && r <= 3) ? rt[r] : "";
     }
     const char *acts[3] = { "Prepared / Author", "Reviewed", "Approved" };
@@ -788,6 +807,7 @@ int export_job_start(int kind, time_t t0, time_t t1, char *msg, size_t msglen)
     job_finished = 0;
     job_kind = kind; job_t0 = t0; job_t1 = t1;
     job_pm = 0; job_cancel = 0; job_step[0] = 0;
+    if (kind == EXPORT_PDF) sig_capture();
     pthread_mutex_unlock(&job_mx);
 
     pthread_t th;
