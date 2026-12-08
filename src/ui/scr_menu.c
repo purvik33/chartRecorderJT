@@ -17,6 +17,7 @@
 #include "diag.h"
 #include "users.h"
 #include "update.h"
+#include "cardfw.h"
 #include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -3831,6 +3832,7 @@ static void build_about(void)
 /* ---- Software update (OTA from GitHub Releases) ------------------------ */
 
 static lv_obj_t  *upd_status, *upd_btn_check, *upd_btn_install;
+static lv_obj_t  *cf_status, *cf_btn_check, *cf_btn_install;
 static lv_timer_t *upd_timer;
 
 static void upd_ui_sync(void)
@@ -3843,10 +3845,35 @@ static void upd_ui_sync(void)
         s == UPD_UPTODATE || s == UPD_RESTARTING ? COL_ACCENT
                          : COL_MUTED, 0);
 
-    if (s == UPD_NEWER)
+    cf_state_t c = cardfw_state();
+    int cf_busy  = (c == CF_CHECKING || c == CF_INSTALLING);
+    int upd_busy = (s == UPD_CHECKING || s == UPD_DOWNLOADING ||
+                    s == UPD_RESTARTING);
+
+    /* the software update restarts the recorder: not while a card is
+     * being loaded */
+    if (s == UPD_NEWER && c != CF_INSTALLING)
         lv_obj_remove_state(upd_btn_install, LV_STATE_DISABLED);
     else
         lv_obj_add_state(upd_btn_install, LV_STATE_DISABLED);
+
+    /* input card firmware */
+    static char cf_text[900];
+    cardfw_message(cf_text, sizeof(cf_text));
+    if (strcmp(lv_label_get_text(cf_status), cf_text) != 0)
+        lv_label_set_text(cf_status, cf_text);
+    lv_obj_set_style_text_color(cf_status,
+        c == CF_ERROR ? COL_ALARM_TXT :
+        c == CF_NEWER || c == CF_UPTODATE || c == CF_DONE ||
+        c == CF_INSTALLING ? COL_TEXT : COL_MUTED, 0);
+    if (c == CF_NEWER && !upd_busy)
+        lv_obj_remove_state(cf_btn_install, LV_STATE_DISABLED);
+    else
+        lv_obj_add_state(cf_btn_install, LV_STATE_DISABLED);
+    if (cf_busy || s == UPD_DOWNLOADING || s == UPD_RESTARTING)
+        lv_obj_add_state(cf_btn_check, LV_STATE_DISABLED);
+    else
+        lv_obj_remove_state(cf_btn_check, LV_STATE_DISABLED);
 
     if (s == UPD_CHECKING || s == UPD_DOWNLOADING ||
         s == UPD_RESTARTING)
@@ -3877,6 +3904,40 @@ static void upd_install_cb(lv_event_t *e)
     LV_UNUSED(e);
     update_apply_async();
     upd_ui_sync();
+}
+
+static void cf_check_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    cardfw_check_async();
+    upd_ui_sync();
+}
+
+static void cf_install_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    cardfw_apply_async();
+    upd_ui_sync();
+}
+
+/* one of the two action buttons of an update section */
+static lv_obj_t *upd_button(lv_obj_t *parent, int x, const char *text,
+                            lv_event_cb_t cb)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_size(b, 220, 46);
+    lv_obj_align(b, LV_ALIGN_LEFT_MID, x, 0);
+    lv_obj_set_style_bg_color(b, COL_ACCENT, 0);
+    lv_obj_set_style_bg_color(b, COL_PANEL, LV_STATE_DISABLED);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, text);
+    lv_obj_set_style_text_font(l, &font_units_14, 0);
+    lv_obj_set_style_text_color(l, COL_BG, 0);
+    lv_obj_set_style_text_color(l, COL_MUTED, LV_STATE_DISABLED);
+    lv_obj_center(l);
+    return b;
 }
 
 static void build_update_form(void)
@@ -3958,6 +4019,49 @@ static void build_update_form(void)
     lv_obj_set_style_text_font(note, &font_units_12, 0);
     lv_obj_set_width(note, LV_PCT(100));
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+
+    /* ---- input card firmware: same server, loaded over the Card link ---- */
+    row = form_row("Input card firmware");
+    lv_obj_set_style_text_color(lv_obj_get_child(row, 0), COL_TEXT, 0);
+    lv_obj_set_style_text_font(lv_obj_get_child(row, 0), &font_units_16, 0);
+    lv_obj_t *cs = lv_label_create(row);
+    lv_label_set_text_fmt(cs, "github.com/%s",
+        g_cfg.card_repo[0] ? g_cfg.card_repo : g_cfg.update_repo);
+    lv_obj_set_style_text_font(cs, &font_units_14, 0);
+    lv_obj_set_style_text_color(cs, COL_MUTED, 0);
+    lv_obj_align(cs, LV_ALIGN_RIGHT_MID, -8, 0);
+
+    lv_obj_t *cbtns = lv_obj_create(panel);
+    lv_obj_set_size(cbtns, LV_PCT(100), 56);
+    lv_obj_set_style_bg_opa(cbtns, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(cbtns, 0, 0);
+    lv_obj_set_style_pad_all(cbtns, 0, 0);
+    lv_obj_remove_flag(cbtns, LV_OBJ_FLAG_SCROLLABLE);
+    cf_btn_check = upd_button(cbtns, 0,
+        LV_SYMBOL_REFRESH "  Check card firmware", cf_check_cb);
+    cf_btn_install = upd_button(cbtns, 236,
+        LV_SYMBOL_DOWNLOAD "  Install on cards", cf_install_cb);
+    lv_obj_add_state(cf_btn_install, LV_STATE_DISABLED);
+
+    cf_status = lv_label_create(panel);
+    lv_label_set_text(cf_status, "");
+    lv_obj_set_style_text_font(cf_status, &font_units_14, 0);
+    lv_obj_set_style_text_color(cf_status, COL_MUTED, 0);
+    lv_obj_set_width(cf_status, LV_PCT(100));
+    lv_label_set_long_mode(cf_status, LV_LABEL_LONG_WRAP);
+
+    lv_obj_t *cnote = lv_label_create(panel);
+    lv_label_set_text(cnote,
+        "The newest release that carries a card firmware file (.jfw) is"
+        " downloaded and checked, then loaded onto each card that runs an"
+        " older version, one card after the other. The other cards go on"
+        " measuring; calibration and settings of the card are kept. If an"
+        " update is interrupted the card waits in boot mode: check and"
+        " install again.");
+    lv_obj_set_style_text_color(cnote, COL_MUTED, 0);
+    lv_obj_set_style_text_font(cnote, &font_units_12, 0);
+    lv_obj_set_width(cnote, LV_PCT(100));
+    lv_label_set_long_mode(cnote, LV_LABEL_LONG_WRAP);
 
     upd_ui_sync();
     upd_timer = lv_timer_create(upd_poll, 300, NULL);
@@ -4927,6 +5031,18 @@ void scr_menu_debug(const char *cmd)
     if (!strcmp(cmd, "cal")) {
         page_open(svc_icons[S_CAL], svc_names[S_CAL], 1);
         build_cal_form();
+        return;
+    }
+    /* software / card firmware update page */
+    if (!strcmp(cmd, "swupdate")) {
+        page_open(svc_icons[S_UPDATE], svc_names[S_UPDATE], 1);
+        build_update_form();
+        return;
+    }
+    if (!strcmp(cmd, "cfcheck"))   { cf_check_cb(NULL);   return; }
+    if (!strcmp(cmd, "cfinstall")) { cf_install_cb(NULL); return; }
+    if (sscanf(cmd, "pscroll %d", &n) == 1) {
+        lv_obj_scroll_to_y(panel, n, LV_ANIM_OFF);
         return;
     }
     /* channel setup and card configuration pages */

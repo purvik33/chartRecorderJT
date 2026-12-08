@@ -5,8 +5,9 @@
 #define COMM_H
 
 #include <stdint.h>
+#include "card_update.h"
 
-void comm_init(void);          /* starts the acquisition thread */
+void comm_init(void);         /* starts the acquisition thread */
 
 /* Modbus link status for the UI ("COMM OK" / "COMM FAIL" indicator) */
 int  comm_link_ok(void);
@@ -43,6 +44,24 @@ int  comm_cal_recover(void);
  * receives a per-card summary for the UI either way. The recorder port
  * is left at the new rate, so the caller must store it in g_cfg.baud. */
 int comm_bus_baud_change(int new_baud, char *report, int rep_n);
+
+/* ---- card firmware update over the Card link (iUAI_8CH bootloader) ----
+ * comm_card_query: firmware / bootloader version of a card (0x0214 = 2.14).
+ * bootmode = 1 when the card waits in its bootloader (an update was cut
+ * short): fw is then the version of the firmware it holds, 0 = none.
+ * Returns 0, or -1 when nothing answers on that address. */
+int comm_card_query(int slave, uint16_t *fw, uint16_t *boot, int *bootmode);
+
+/* Load a firmware image (.jfw file in memory) onto one card: boot mode,
+ * transfer, check, start, read the new version back. Blocks for the whole
+ * update (about 20 s at 115200); the other cards are polled meanwhile and
+ * the channels of this card show COMM. Returns CU_OK or a CU_E_x code
+ * (cu_strerror). progress may be NULL. */
+int comm_card_update(int slave, const uint8_t *file, uint32_t len,
+                     cu_result_t *res,
+                     void (*progress)(void *ctx, int stage, uint32_t done,
+                                      uint32_t total),
+                     void *ctx);
 
 /* mINT-08AI input type code -> display name (codes 0..19) */
 const char *mb_type_name(unsigned code);

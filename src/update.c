@@ -4,6 +4,7 @@
  * never blocks. The previous binary is kept beside the new one as
  * .bak for manual rollback. */
 #include "update.h"
+#include "cardfw.h"
 #include "config.h"
 #include "events.h"
 #include "version.h"
@@ -169,6 +170,145 @@ static void find_asset_url(const char *body)
         }
         p = e;
     }
+}
+
+/* ---- any release asset by file extension (card firmware) ---------------
+ * The GitHub API answers in formatted JSON ("key": "value" with spaces and
+ * line breaks), so the values are read with a small tolerant reader. */
+
+/* value of the first string member `key` at or after p; NULL if none.
+ * The value is copied without its quotes; escapes are not expected in the
+ * fields read here (urls, file names, tags). */
+static const char *json_str(const char *p, const char *key, char *out, int n)
+{
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t pl = strlen(pat);
+    while ((p = strstr(p, pat)) != NULL) {
+        const char *q = p + pl;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') { p += pl; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != '\"') { p += pl; continue; }
+        q++;
+        int i = 0;
+        while (*q && *q != '\"' && i < n - 1) out[i++] = *q++;
+        out[i] = 0;
+        return q;
+    }
+    return NULL;
+}
+
+static int ends_with_nocase(const char *s, const char *suffix)
+{
+    size_t a = strlen(s), b = strlen(suffix);
+    if (a < b) return 0;
+    s += a - b;
+    for (; *suffix; s++, suffix++) {
+        char x = *s, y = *suffix;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+int update_fetch_asset(const char *repo, const char *suffix,
+                       const char *outfile, char *name, int name_n,
+                       char *tag, int tag_n, char *err, int err_n)
+{
+    static char body[262144];           /* the 10 newest releases */
+    static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    char auth[120], cmd[620], url[260], nm[100];
+    int rc = -1;
+
+    if (name_n > 0) name[0] = 0;
+    if (tag_n > 0)  tag[0] = 0;
+    if (!valid_repo(repo)) {
+        snprintf(err, (size_t)err_n, "Repository '%s' has invalid characters",
+                 repo);
+        return -1;
+    }
+    pthread_mutex_lock(&mtx);
+    auth_arg(auth, sizeof(auth));
+    snprintf(cmd, sizeof(cmd),
+             "curl -sL -m 20 %s"
+             "\"https://api.github.com/repos/%s/releases?per_page=10\"",
+             auth, repo);
+    if (run_capture(cmd, body, sizeof(body)) != 0) {
+        snprintf(err, (size_t)err_n,
+                 "Update server not reachable - check the network");
+        goto out;
+    }
+
+    /* every asset object starts with its API url (.../releases/assets/ID)
+     * followed by its name; releases come newest first, so the first file
+     * with the wanted extension is the newest one */
+    url[0] = 0;
+    const char *p = body, *hit = NULL;
+    while ((p = strstr(p, "/releases/assets/")) != NULL) {
+        const char *b = p;
+        while (b > body && b[-1] != '\"') b--;          /* start of the url */
+        const char *e = strchr(p, '\"');
+        if (!e) break;
+        if (json_str(e, "name", nm, sizeof(nm)) &&
+            ends_with_nocase(nm, suffix) &&
+            (size_t)(e - b) < sizeof(url) && !strncmp(b, "https://", 8)) {
+            memcpy(url, b, (size_t)(e - b));
+            url[e - b] = 0;
+            hit = b;
+            break;
+        }
+        p = e;
+    }
+    if (!hit) {
+        if (strstr(body, "\"tag_name\""))
+            snprintf(err, (size_t)err_n,
+                     "No %s file in the releases of %s", suffix, repo);
+        else
+            snprintf(err, (size_t)err_n, "No release found on %s", repo);
+        goto out;
+    }
+    if (!url_safe(url)) {
+        snprintf(err, (size_t)err_n, "Download address refused (unsafe)");
+        goto out;
+    }
+    /* the release this asset belongs to: the last tag before it */
+    {
+        const char *t = body, *last = NULL;
+        char tg[40];
+        while ((t = strstr(t, "\"tag_name\"")) != NULL && t < hit) {
+            last = t;
+            t += 10;
+        }
+        if (last && json_str(last, "tag_name", tg, sizeof(tg)) && tag_n > 0)
+            snprintf(tag, (size_t)tag_n, "%s", tg);
+    }
+    /* file name for the screen: plain characters only */
+    {
+        int i = 0;
+        for (const char *c = nm; *c && i < name_n - 1; c++)
+            if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                (*c >= '0' && *c <= '9') || *c == '.' || *c == '_' ||
+                *c == '-')
+                name[i++] = *c;
+        if (name_n > 0) name[i] = 0;
+    }
+
+    remove(outfile);
+    snprintf(cmd, sizeof(cmd),
+             "curl -sL -m 120 %s-H \"Accept: application/octet-stream\""
+             " -o %s \"%s\"", auth, outfile, url);
+    if (system(cmd) != 0) {
+        remove(outfile);
+        snprintf(err, (size_t)err_n, "Download failed - try again");
+        goto out;
+    }
+    rc = 0;
+out:
+    pthread_mutex_unlock(&mtx);
+    return rc;
 }
 
 static void *check_thread(void *a)
@@ -357,6 +497,8 @@ void update_check_async(void)
 void update_apply_async(void)
 {
     if (st != UPD_NEWER) return;
+    /* the restart at the end would cut a card update in half */
+    if (cardfw_state() == CF_INSTALLING) return;
     st = UPD_DOWNLOADING;
     pthread_t t;
     pthread_create(&t, NULL, apply_thread, NULL);

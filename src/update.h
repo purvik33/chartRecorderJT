@@ -28,4 +28,13 @@ const char *update_message(void);   /* human-readable status line */
 void update_check_async(void);      /* -> UPTODATE / NEWER / ERROR */
 void update_apply_async(void);      /* only valid in UPD_NEWER     */
 
+/* Download the newest release asset whose file name ends in `suffix`
+ * (e.g. ".jfw") from the GitHub repository `repo` into `outfile` (a plain
+ * file name in the working directory). Blocking: call it from a worker
+ * thread. Returns 0, or -1 with a text for the operator in err. name / tag
+ * receive the asset's file name and the release tag it came from. */
+int update_fetch_asset(const char *repo, const char *suffix,
+                       const char *outfile, char *name, int name_n,
+                       char *tag, int tag_n, char *err, int err_n);
+
 #endif

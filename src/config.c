@@ -73,6 +73,7 @@ static void set_defaults(void)
      * every unit can check for updates out of the box */
     strcpy(g_cfg.update_repo, "purvik33/chartRecorderJT");
     g_cfg.update_token[0] = 0;
+    g_cfg.card_repo[0] = 0;
     g_cfg.web_enable = 1;
     g_cfg.web_port   = 8080;
     g_cfg.web_auth   = 1;
@@ -178,6 +179,7 @@ void config_load(void)
             else if (!strcmp(key, "web_pass"))       { strncpy(g_cfg.web_pass, val, sizeof(g_cfg.web_pass)-1); g_cfg.web_pass[sizeof(g_cfg.web_pass)-1]=0; }
             else if (!strcmp(key, "update_repo"))    { strncpy(g_cfg.update_repo,  val, sizeof(g_cfg.update_repo)-1);  g_cfg.update_repo[sizeof(g_cfg.update_repo)-1] = 0; }
             else if (!strcmp(key, "update_token"))   { strncpy(g_cfg.update_token, val, sizeof(g_cfg.update_token)-1); g_cfg.update_token[sizeof(g_cfg.update_token)-1] = 0; }
+            else if (!strcmp(key, "card_repo"))      { strncpy(g_cfg.card_repo,    val, sizeof(g_cfg.card_repo)-1);    g_cfg.card_repo[sizeof(g_cfg.card_repo)-1] = 0; }
             else if (!strcmp(key, "cfr_enable"))     g_cfg.cfr_enable = atoi(val);
             else if (!strcmp(key, "esign_enable"))   g_cfg.esign_enable = atoi(val);
             else if (!strcmp(key, "pin_expiry_days")) g_cfg.pin_expiry_days = atoi(val);
@@ -332,6 +334,7 @@ int config_save(void)
     fprintf(f, "\n[update]\n");
     fprintf(f, "update_repo=%s\n",  g_cfg.update_repo);
     fprintf(f, "update_token=%s\n", g_cfg.update_token);
+    fprintf(f, "card_repo=%s\n",    g_cfg.card_repo);
     fprintf(f, "\n[users]\n");
     fprintf(f, "cfr_enable=%d\n", g_cfg.cfr_enable);
     fprintf(f, "esign_enable=%d\n", g_cfg.esign_enable);

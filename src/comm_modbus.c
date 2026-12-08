@@ -11,6 +11,7 @@
 #include "alarm.h"
 #include "events.h"
 #include "cal_logic.h"
+#include "boot_shared.h"
 #ifdef RECORDER_SIM
 #include "card_sim.h"
 #endif
@@ -64,6 +65,27 @@ static int serial_read(serial_t h, uint8_t *buf, int n)
 }
 static void serial_flush(serial_t h) { PurgeComm(h, PURGE_RXCLEAR); }
 static void serial_close(serial_t h) { CloseHandle(h); }
+/* read whatever arrives within timeout_ms (returns at the first bytes);
+ * serial_read_done() puts the normal poll time-outs back */
+static int serial_read_some(serial_t h, uint8_t *buf, int max, int timeout_ms)
+{
+    COMMTIMEOUTS to = { .ReadIntervalTimeout = MAXDWORD,
+                        .ReadTotalTimeoutMultiplier = MAXDWORD,
+                        .ReadTotalTimeoutConstant = (DWORD)timeout_ms,
+                        .WriteTotalTimeoutConstant = 200 };
+    DWORD r = 0;
+    SetCommTimeouts(h, &to);
+    ReadFile(h, buf, (DWORD)max, &r, NULL);
+    return (int)r;
+}
+static void serial_read_done(serial_t h)
+{
+    COMMTIMEOUTS to = { .ReadIntervalTimeout = 20,
+                        .ReadTotalTimeoutConstant = 200,
+                        .ReadTotalTimeoutMultiplier = 2,
+                        .WriteTotalTimeoutConstant = 200 };
+    SetCommTimeouts(h, &to);
+}
 
 #else /* POSIX */
 #include <fcntl.h>
@@ -73,6 +95,7 @@ static void serial_close(serial_t h) { CloseHandle(h); }
 #include <linux/gpio.h>
 #include <linux/serial.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <string.h>
 #include <stdlib.h>
 typedef int serial_t;
@@ -222,6 +245,20 @@ static int serial_read(serial_t fd, uint8_t *buf, int n)
 }
 static void serial_flush(serial_t fd) { tcflush(fd, TCIFLUSH); }
 static void serial_close(serial_t fd) { close(fd); }
+/* read whatever arrives within timeout_ms (returns at the first bytes) */
+static int serial_read_some(serial_t fd, uint8_t *buf, int max, int timeout_ms)
+{
+    fd_set set;
+    struct timeval tv;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (select(fd + 1, &set, NULL, NULL, &tv) <= 0) return 0;
+    int r = (int)read(fd, buf, (size_t)max);
+    return r > 0 ? r : 0;
+}
+static void serial_read_done(serial_t fd) { (void)fd; }
 #endif
 
 /* ---- Modbus RTU ------------------------------------------------------ */
@@ -448,6 +485,143 @@ int comm_bus_baud_change(int new_baud, char *report, int rep_n)
     return ok_cnt;
 }
 
+/* ---- card firmware update (RS-485 bootloader of the iUAI_8CH card) -------
+ * The update core (card_update.c, a copy of the one in the card firmware
+ * project) talks through upd_xfer(). Every exchange takes bus_mtx on its
+ * own, so the poll loop goes on reading the OTHER cards between two frames;
+ * the card being loaded is left alone by the poll loop (upd_slave) and its
+ * channels show COMM. A card in boot mode ignores frames for other
+ * addresses, and so do the other cards with ours. */
+static volatile int upd_slave;      /* slave being loaded, 0 = none */
+
+static int upd_xfer(void *ctx, const uint8_t *tx, int txlen, uint8_t *rx,
+                    int rxmax, int timeout_ms)
+{
+    /* The end of an answer is SILENCE on the line, never "the CRC fits":
+     * an answer whose last CRC byte is 00 already has a fitting CRC one
+     * byte early (see the bootloader README). Same times as the bench
+     * tool that passed on the real cards. */
+    static uint8_t buf[320];
+    int baud      = g_cfg.baud > 0 ? g_cfg.baud : 9600;
+    int gap_ms    = 40 + 40000 / baud;
+    int settle_ms = 30 + 22000 / baud;
+    int n = 0, got, lim;
+    (void)ctx;
+
+    pthread_mutex_lock(&bus_mtx);
+    if (bus == SERIAL_BAD) {
+        pthread_mutex_unlock(&bus_mtx);
+        return 0;
+    }
+    /* frame gap: the card in boot mode needs up to 4.1 ms of silence
+     * after the poll traffic of the other cards */
+    msleep(6);
+    serial_flush(bus);
+    if (serial_write(bus, tx, txlen) != txlen) {
+        pthread_mutex_unlock(&bus_mtx);
+        return 0;
+    }
+    lim = rxmax < (int)sizeof(buf) ? rxmax : (int)sizeof(buf);
+    got = serial_read_some(bus, buf, lim, timeout_ms);
+    while (got > 0) {
+        n += got;
+        if (n >= lim) break;
+        got = serial_read_some(bus, buf + n, lim - n,
+                               (n >= 5 && crc16(buf, n) == 0) ? settle_ms
+                                                              : gap_ms);
+    }
+    serial_read_done(bus);
+    if (n > 0) memcpy(rx, buf, (size_t)n);
+    pthread_mutex_unlock(&bus_mtx);
+    return n;
+}
+
+static void upd_sleep(void *ctx, int ms) { (void)ctx; msleep(ms); }
+
+#ifdef RECORDER_SIM
+/* PC simulator in demo mode: three pretend cards, so the update page can
+ * be tried without hardware. Nothing here runs on the recorder. */
+static uint16_t sim_card_fw[MB_MAX_CARDS] =
+    { 0x0213, 0x0213, 0x0213, 0x0213, 0x0213 };
+#endif
+
+int comm_card_query(int slave, uint16_t *fw, uint16_t *boot, int *bootmode)
+{
+    uint16_t r[2];
+    *fw = 0; *boot = 0; *bootmode = 0;
+#ifdef RECORDER_SIM
+    if (g_cfg.source != SRC_MODBUS) {
+        int card = slave - g_cfg.slave_base;
+        if (card < 0 || card >= MB_MAX_CARDS) return -1;
+        *fw = sim_card_fw[card]; *boot = 0x0103;
+        return 0;
+    }
+#endif
+    if (g_cfg.source != SRC_MODBUS) return -1;
+    if (mb_service_read(slave, 4, BL_IR_FW_VERSION, 2, r) == 0) {
+        *fw = r[0]; *boot = r[1];
+        return 0;
+    }
+    /* no Modbus answer: a card left in boot mode by an update that was
+     * cut short answers the bootloader's own question */
+    cu_port_t p = { NULL, upd_xfer, upd_sleep, NULL };
+    cu_info_t info;
+    if (cu_info(&p, (uint8_t)slave, &info) == CU_OK) {
+        *bootmode = 1;
+        *boot = info.boot_version;
+        *fw   = info.app_valid ? info.app_version : 0;
+        return 0;
+    }
+    return -1;
+}
+
+int comm_card_update(int slave, const uint8_t *file, uint32_t len,
+                     cu_result_t *res,
+                     void (*progress)(void *, int, uint32_t, uint32_t),
+                     void *ctx)
+{
+    int card = slave - g_cfg.slave_base;
+#ifdef RECORDER_SIM
+    if (g_cfg.source != SRC_MODBUS) {
+        cu_image_t img;
+        int r = cu_image_check(file, len, &img);
+        if (r != CU_OK) return r;
+        if (card < 0 || card >= MB_MAX_CARDS) return CU_E_NO_ANSWER;
+        if (progress) progress(ctx, CU_STAGE_ENTER, 0, img.size);
+        msleep(600);
+        for (uint32_t d = 0; d <= img.size; d += img.size / 25 + 1) {
+            if (progress) progress(ctx, CU_STAGE_DATA, d, img.size);
+            msleep(120);
+        }
+        if (progress) progress(ctx, CU_STAGE_START, 0, 0);
+        msleep(600);
+        if (res) {
+            memset(res, 0, sizeof(*res));
+            res->old_version = sim_card_fw[card];
+            res->new_version = img.version;
+            res->boot_version = 0x0103;
+        }
+        sim_card_fw[card] = img.version;
+        return CU_OK;
+    }
+#endif
+    if (g_cfg.source != SRC_MODBUS || slave < 1 || slave > 247)
+        return CU_E_NO_ANSWER;
+
+    cu_port_t p = { ctx, upd_xfer, upd_sleep, progress };
+    upd_slave = slave;
+    /* the card measures nothing while it is in boot mode */
+    if (card >= 0 && card < g_cfg.cards) {
+        data_lock();
+        for (int c = 0; c < CH_PER_GROUP; c++)
+            g_ch[card * CH_PER_GROUP + c].status = CH_COMM;
+        data_unlock();
+    }
+    int r = cu_update(&p, (uint8_t)slave, file, len, res);
+    upd_slave = 0;
+    return r;
+}
+
 /* mINT-08AI input type table, document m25A/om/101 issue 11 */
 const char *mb_type_name(unsigned code)
 {
@@ -631,6 +805,14 @@ void *comm_modbus_thread(void *arg)
         for (int card = 0; card < g_cfg.cards; card++) {
             uint16_t regs[16];
             int slave = g_cfg.slave_base + card;
+
+            /* a card that is taking new firmware is in boot mode: do not
+             * poll it (its channels show COMM), and do not count the
+             * silence as a lost link - the bus must stay open */
+            if (slave == upd_slave) {
+                any_ok = 1;
+                continue;
+            }
 
             /* retry a few times within the cycle to ride out transient
              * single-frame glitches before counting this cycle as a miss */

@@ -21,6 +21,13 @@ else()
 endif()
 add_compile_definitions(LV_LVGL_H_INCLUDE_SIMPLE)
 
+# Bench build: card firmware update can be started without the screen and
+# from a local file (see src/cardfw.c). Never for a recorder that ships.
+option(CARDFW_BENCH "Card firmware update bench hooks" OFF)
+if(CARDFW_BENCH)
+    add_compile_definitions(CARDFW_BENCH=1)
+endif()
+
 # LVGL v9 fetched automatically, configured by our lv_conf.h
 set(LV_CONF_PATH ${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h CACHE STRING "" FORCE)
 include(FetchContent)
@@ -44,6 +51,8 @@ add_executable(recorder_ui
     src/diag.c
     src/users.c
     src/update.c
+    src/cardfw.c
+    src/card_update.c
     src/webserver.c
     src/email.c
     src/export.c

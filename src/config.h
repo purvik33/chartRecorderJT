@@ -80,6 +80,8 @@ typedef struct {
     /* OTA update: GitHub repo "owner/name" + token for private repos */
     char update_repo[64];
     char update_token[84];
+    /* input card firmware (*.jfw release asset); empty = update_repo */
+    char card_repo[64];
 
     /* built-in web server (read-only dashboard + CSV download) */
     int  web_enable;

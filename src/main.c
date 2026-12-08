@@ -11,6 +11,7 @@
 #include "webserver.h"
 #include "email.h"
 #include "diag.h"
+#include "cardfw.h"
 #include "ui/ui.h"
 #include <time.h>
 #include <signal.h>
@@ -223,6 +224,9 @@ int main(int argc, char **argv)
     webserver_init();  /* read-only dashboard + CSV download        */
     email_init();      /* alarm email notification sender           */
     diag_boot();       /* boot self test (background, results in log) */
+#ifdef CARDFW_BENCH
+    cardfw_bench_start();
+#endif
     event_log("SYSTEM", "Logging started; interval %d s",
               g_cfg.store_interval);
 
