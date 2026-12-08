@@ -105,6 +105,18 @@ static void sd_notify_raw(const char *state) { (void)state; }
 static char  script_buf[1024];
 static char *script_pos;
 
+/* scripted finger: "touch X Y" presses the screen there, "release" lifts it.
+ * A second pointer device, so a tap goes through the same LVGL input path as
+ * a real touch (press, release, click), not a faked event. */
+static int tp_x, tp_y, tp_down;
+static void tp_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    LV_UNUSED(indev);
+    data->point.x = tp_x;
+    data->point.y = tp_y;
+    data->state = tp_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
 static void script_shot_obj(lv_obj_t *obj, const char *file)
 {
     lv_draw_buf_t *snap = lv_snapshot_take(obj, LV_COLOR_FORMAT_ARGB8888);
@@ -154,6 +166,8 @@ static void script_tick(lv_timer_t *t)
     if (!strcmp(cmd, "menu"))              ui_debug_view(VIEW_MENU);
     else if (sscanf(cmd, "view %d", &vn) == 1) ui_debug_view(vn);
     else if (!strncmp(cmd, "hdr", 3))     ui_debug_header(cmd);
+    else if (sscanf(cmd, "touch %d %d", &tp_x, &tp_y) == 2) tp_down = 1;
+    else if (!strcmp(cmd, "release"))      tp_down = 0;
     else if (!strcmp(cmd, "perf")) {       /* UI loop cost since last "perf" */
         printf("PERF loops %lu  avg %.2f ms  max %.2f ms\n", perf_n,
                perf_n ? perf_sum / (double)perf_n : 0.0, perf_max);
@@ -196,6 +210,11 @@ int main(int argc, char **argv)
     snprintf(title, sizeof(title), "%s  %s", g_cfg.brand, g_cfg.model);
     lv_sdl_window_set_title(disp, title);
     lv_sdl_mouse_create();
+    if (getenv("PR40_SCRIPT")) {            /* the scripted finger */
+        lv_indev_t *tp = lv_indev_create();
+        lv_indev_set_type(tp, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(tp, tp_read);
+    }
 #else
     /* Usage: recorder_ui [drm-card] [input-event]
      * HDMI + mouse:   ./recorder_ui /dev/dri/card1 /dev/input/event0
