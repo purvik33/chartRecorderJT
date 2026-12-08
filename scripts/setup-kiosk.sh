@@ -57,6 +57,12 @@ if [ -x /usr/sbin/plymouth-set-default-theme ]; then
         grep -q "$opt" $CMDLINE || sed -i "s/$/ $opt/" $CMDLINE
     done
     plymouth-set-default-theme -R jetpace     # also rebuilds the initramfs
+    # The display controller is announced a few ms before its panel is
+    # usable; Plymouth, opening it at once, then shows three boxes instead
+    # of the logo (about 1 start in 5). Hold the event until the panel is up.
+    install -m 755 "$APPDIR"/scripts/plymouth/jp-display-ready /usr/local/sbin/jp-display-ready
+    install -m 644 "$APPDIR"/scripts/plymouth/61-jp-display-ready.rules /etc/udev/rules.d/61-jp-display-ready.rules
+    udevadm control --reload
 else
     echo "   NOTE: plymouth is not installed - the screen stays black until"
     echo "   the recorder starts (apt install plymouth plymouth-themes)."

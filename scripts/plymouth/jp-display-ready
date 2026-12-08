@@ -1,0 +1,25 @@
+#!/bin/sh
+# Called by udev for the display controller ($1 = card name, e.g. card1)
+# before its "added" event is passed on (61-jp-display-ready.rules).
+# Waits until one of its outputs reports "connected" (the DSI panel), at
+# most 2 s.
+#
+# Why: the kernel announces the display controller a few milliseconds before
+# its outputs are usable. The boot splash (Plymouth) opens it at once; when it
+# is that little bit too early it finds no screen, takes that as "no display
+# at all" and shows its text screen (three boxes) for the rest of that start
+# instead of the logo. Seen on about 1 start in 5 on the recorder.
+T0=$(cut -d' ' -f1 /proc/uptime)
+i=0
+while [ $i -lt 100 ]; do
+    for f in /sys/class/drm/"$1"-*/status; do
+        if [ -r "$f" ] && [ "$(cat "$f")" = "connected" ]; then
+            echo "$1 ready: asked at $T0 s, panel connected at $(cut -d' ' -f1 /proc/uptime) s ($i waits)" > /run/jp-display-ready.log
+            exit 0
+        fi
+    done
+    sleep 0.02
+    i=$((i + 1))
+done
+echo "$1: no connected output after 2 s (asked at $T0 s)" > /run/jp-display-ready.log
+exit 0

@@ -1,0 +1,4 @@
+# JETPACE recorder: pass the display controller on only when its panel is
+# usable (see /usr/local/sbin/jp-display-ready). Without this the boot splash
+# sometimes shows three boxes instead of the logo.
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]", DRIVERS=="vc4-drm", PROGRAM="/usr/local/sbin/jp-display-ready %k"
