@@ -120,19 +120,22 @@ static int head, count;
 static int open_evt[CH_TOTAL];
 static int inited;
 
+static int slot_is_open(int slot)
+{
+    for (int i = 0; i < CH_TOTAL; i++)
+        if (open_evt[i] == slot) return 1;
+    return 0;
+}
+
 static void push_event(int ch, alarm_type_t type, float value)
 {
+    /* Never reuse the slot of an episode that is still open: writing a CLEAR
+     * for an alarm that is still present would put a false entry in the
+     * alarm file (and a second SET + e-mail on the next pass). At most
+     * CH_TOTAL slots are open, so a free one is always found. */
+    for (int k = 0; k < CH_TOTAL && slot_is_open(head); k++)
+        head = (head + 1) % ALARM_HIST;
     alarm_evt_t *e = &hist[head];
-    /* about to reuse this ring slot: if it still holds an OPEN episode, close
-     * it in the log first so its CLEAR is never lost (audit completeness) */
-    for (int i = 0; i < CH_TOTAL; i++)
-        if (open_evt[i] == head) {
-            if (e->t_clear == 0) {
-                e->t_clear = time(NULL);
-                alarm_stage_row(e, "CLEAR");
-            }
-            open_evt[i] = -1;
-        }
 
     e->t_set   = time(NULL);
     e->t_clear = 0;
@@ -170,7 +173,7 @@ static void close_event(int ch)
  *    the first valid reading, instead of staying "ACTIVE" in the history
  *    and the reports for ever.
  * Runs once, before the first evaluation, without the data lock (file I/O). */
-#define RESTORE_DAYS 31
+#define RESTORE_DAYS 92
 static void alarm_restore_open(void)
 {
     static alarm_rec_t recs[400];
@@ -347,7 +350,9 @@ void alarm_ack_all(void)
 
     int nr = 0, nacked = 0;
     data_lock();
-    for (int i = 0; i < count; i++) {
+    for (int k = 0; k < count; k++) {
+        /* oldest first, so the ACK rows come in episode order */
+        int i = (head - count + k + 2 * ALARM_HIST) % ALARM_HIST;
         if (!hist[i].acked && !hist[i].deleted) {
             hist[i].t_ack = time(NULL);
             if (nr < ALARM_HIST) alarm_fmt_row(&ack_rows[nr++], &hist[i], "ACK");
@@ -506,8 +511,23 @@ int alarm_records_load(time_t t0, time_t t1, alarm_rec_t *out, int max)
                 snprintf(r->set_ts, sizeof(r->set_ts), "%s", ts);
                 r->ack_ts[0] = 0;
                 r->clr_ts[0] = 0;
+            } else if (!strcmp(ev, "ACK")) {
+                /* "Acknowledge all" writes one ACK per waiting episode,
+                 * oldest first: each belongs to the oldest episode of this
+                 * channel/type that has no ACK yet (the newest one would
+                 * take the first ACK and lose the others) */
+                int pick = -1;   /* back from the newest to the first one
+                                    that already has its ACK */
+                for (int i = n - 1; i >= 0; i--) {
+                    alarm_rec_t *r = &AR(i);
+                    if (strcmp(r->ch, ch) || strcmp(r->type, ty)) continue;
+                    if (r->ack_ts[0]) break;
+                    if (strcmp(r->set_ts, ts) <= 0) pick = i;
+                }
+                if (pick >= 0)
+                    snprintf(AR(pick).ack_ts, sizeof(AR(pick).ack_ts), "%s", ts);
             } else {
-                /* attach ACK / CLEAR to the latest matching open record */
+                /* attach CLEAR to the latest matching open record */
                 for (int i = n - 1; i >= 0; i--) {
                     alarm_rec_t *r = &AR(i);
                     if (strcmp(r->ch, ch) || strcmp(r->type, ty))

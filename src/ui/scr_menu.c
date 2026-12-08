@@ -1445,6 +1445,17 @@ static void *wscan_thread(void *a)
     return NULL;
 }
 
+/* Leaving the page deletes these widgets while a scan may still run.
+ * lv_obj_is_valid() is not enough: a widget of the next page can get the
+ * same address. So the pointers are cleared - and the poll timer stopped -
+ * the moment the page goes. */
+static void wscan_page_gone(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    dd_ssids = btn_scan = lbl_scan = NULL;
+    if (wscan_timer) { lv_timer_delete(wscan_timer); wscan_timer = NULL; }
+}
+
 static void wscan_poll(lv_timer_t *t)
 {
     if (!dd_ssids || !lv_obj_is_valid(dd_ssids)) {
@@ -1528,6 +1539,7 @@ static void build_wifi_form(void)
     dd_ssids = form_dd(row, "Tap Scan to search", 0);
     lv_obj_set_width(dd_ssids, 280);
     lv_obj_add_flag(dd_ssids, GP_NOTIFY_SAME);
+    lv_obj_add_event_cb(dd_ssids, wscan_page_gone, LV_EVENT_DELETE, NULL);
     lv_obj_add_event_cb(dd_ssids, ssid_pick_cb, LV_EVENT_VALUE_CHANGED,
                         NULL);
     btn_scan = lv_button_create(row);
@@ -1671,6 +1683,14 @@ static void diag_show_spinner(void)
     lv_label_set_text(lbl_diagwhen, "Testing");
 }
 
+/* same as wscan_page_gone: the self test may outlive its page */
+static void diag_page_gone(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    diag_list = lbl_diagwhen = diag_btn = NULL;
+    if (diag_timer) { lv_timer_delete(diag_timer); diag_timer = NULL; }
+}
+
 static void diag_poll(lv_timer_t *t)
 {
     if (!diag_list || !lv_obj_is_valid(diag_list)) {
@@ -1724,6 +1744,7 @@ static void build_diag_form(void)
     lv_obj_align(lbl_diagwhen, LV_ALIGN_RIGHT_MID, 0, 0);
 
     diag_list = lv_obj_create(panel);
+    lv_obj_add_event_cb(diag_list, diag_page_gone, LV_EVENT_DELETE, NULL);
     lv_obj_set_size(diag_list, LV_PCT(100), 268);
     lv_obj_set_style_bg_color(diag_list, COL_PANEL, 0);
     lv_obj_set_style_border_color(diag_list, COL_BORDER, 0);
@@ -2149,8 +2170,19 @@ static void pk_open(int target)
         gp_attach(c);
         gp_title(c, i == 0 ? "Year" : "Month");
     }
-    lv_calendar_header_dropdown_set_year_list(pk_cal,
-        "2027\n2026\n2025\n2024");
+    {
+        /* years from next year down to 2024, so the list never runs out
+         * (a clock that lost its date may show any year - offer at least
+         * the years up to 2027) */
+        int y = tm.tm_year + 1900, hi = (y > 2026 ? y : 2026) + 1;
+        char yl[400];
+        int n = 0;
+        yl[0] = 0;
+        for (int k = hi; k >= 2024 && n < (int)sizeof(yl) - 8; k--)
+            n += snprintf(yl + n, sizeof(yl) - (size_t)n, "%s%d",
+                          n ? "\n" : "", k);
+        lv_calendar_header_dropdown_set_year_list(pk_cal, yl);
+    }
     lv_calendar_set_today_date(pk_cal, (uint32_t)(tm.tm_year + 1900),
                                (uint32_t)(tm.tm_mon + 1),
                                (uint32_t)tm.tm_mday);
@@ -2455,8 +2487,15 @@ static void cardcfg_read_cb(lv_event_t *e)
     for (int c = 0; c < 8; c++) {
         cfg_read_types[c] = types[c];
         lv_dropdown_set_text(dd_cfgtype[c], NULL);    /* show the selection */
-        if (types[c] < 20)
+        if (types[c] < 20) {
             lv_dropdown_set_selected(dd_cfgtype[c], types[c]);
+        } else {
+            /* a type this recorder does not know: show it as such and leave
+             * it alone on Write unless a type is picked for this channel */
+            static char unk[8][20];
+            snprintf(unk[c], sizeof(unk[c]), "Unknown (%u)", types[c]);
+            lv_dropdown_set_text(dd_cfgtype[c], unk[c]);
+        }
         if (v_ok) {
             char v[16];
             cfg_val_text((int16_t)vals[c], v, sizeof(v));
@@ -2469,6 +2508,12 @@ static void cardcfg_read_cb(lv_event_t *e)
     else
         lv_label_set_text_fmt(lbl_cfgres, "Card %d types read", card + 1);
     lv_obj_set_style_text_color(lbl_cfgres, COL_ACCENT, 0);
+}
+
+/* a type picked by hand replaces the "Unknown"/"not read" text */
+static void cfgtype_pick_cb(lv_event_t *e)
+{
+    lv_dropdown_set_text(lv_event_get_target_obj(e), NULL);
 }
 
 static void cardcfg_write_cb(lv_event_t *e)
@@ -2491,6 +2536,7 @@ static void cardcfg_write_cb(lv_event_t *e)
     for (int c = 0; c < 8; c++) {
         uint16_t ty = (uint16_t)lv_dropdown_get_selected(dd_cfgtype[c]);
         if (ty == cfg_read_types[c]) continue;        /* not changed */
+        if (lv_dropdown_get_text(dd_cfgtype[c])) continue;   /* unknown, not picked */
         changed++;
         if (mb_service_write_verify(slave, REG_TYPE + c, ty) != 0) {
             fails++;
@@ -2562,6 +2608,8 @@ static void build_cardcfg_form(void)
 
         dd_cfgtype[c] = lv_dropdown_create(row);
         lv_dropdown_set_options(dd_cfgtype[c], topts);
+        lv_obj_add_event_cb(dd_cfgtype[c], cfgtype_pick_cb,
+                            LV_EVENT_VALUE_CHANGED, NULL);
         lv_obj_set_size(dd_cfgtype[c], 180, 40);
         lv_obj_align(dd_cfgtype[c], LV_ALIGN_RIGHT_MID, -160, 0);
         lv_obj_set_style_bg_color(dd_cfgtype[c], COL_BG, 0);

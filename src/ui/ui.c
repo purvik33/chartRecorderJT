@@ -233,6 +233,9 @@ static void nav_cb(lv_event_t *e)
 static void group_cb(lv_event_t *e)
 {
     int dir = (int)(intptr_t)lv_event_get_user_data(e);
+    /* the menu has no group: rebuilding it would throw away what is
+     * being typed on the open settings page */
+    if (cur_view == VIEW_MENU) return;
     int cnt = ui_group_count();
     cur_group = (cur_group + dir + cnt) % cnt;
     update_group_label();
