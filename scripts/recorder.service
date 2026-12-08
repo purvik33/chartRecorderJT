@@ -25,6 +25,9 @@ ExecStartPre=-/usr/local/sbin/recorder-rollback /home/rishi/recorder/build
 ExecStart=/home/rishi/recorder/build/recorder_ui /dev/dri/by-path/platform-gpu-card /dev/input/by-id/usb-Weida_Hi-Tech_CoolTouchR_System-event-if00
 # Splash: end the splash daemon once the recorder owns the screen.
 ExecStartPost=-/bin/sh -c 'sleep 3; /usr/bin/plymouth quit --retain-splash'
+# Status lamps RUN / ALARM / LINK (GPIO 21 / 20 / 16) off whenever the
+# recorder is not running - also after a crash, when the program could not.
+ExecStopPost=-/usr/bin/pinctrl set 16,20,21 op dl
 Restart=always
 RestartSec=2
 # Software watchdog: the recorder sends a heartbeat every 10 s from its

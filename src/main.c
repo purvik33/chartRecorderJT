@@ -13,6 +13,7 @@
 #include "diag.h"
 #include "cardfw.h"
 #include "update.h"
+#include "leds.h"
 #include "ui/ui.h"
 #include <time.h>
 #include <signal.h>
@@ -57,6 +58,7 @@ static uint32_t tick_cb(void)
 
 static void recorder_stop_log(void)
 {
+    leds_off();
     event_log("SYSTEM", "Recorder stopped");
 }
 
@@ -252,6 +254,7 @@ int main(int argc, char **argv)
     event_log("SYSTEM", "Logging started; interval %d s",
               g_cfg.store_interval);
 
+    leds_init();                       /* front status lamps */
     sd_notify_raw("READY=1");          /* tell systemd we are up */
     time_t last_wd = 0;
 
@@ -280,6 +283,7 @@ int main(int argc, char **argv)
             perf_n++; perf_sum += ms; if (ms > perf_max) perf_max = ms;
         }
 #endif
+        leds_tick();
         if (wait > 30) wait = 30;
         if (wait < 1)  wait = 1;
         sleep_ms(wait);

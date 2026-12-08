@@ -51,6 +51,7 @@ add_executable(recorder_ui
     src/diag.c
     src/users.c
     src/update.c
+    src/leds.c
     src/cardfw.c
     src/card_update.c
     src/webserver.c
