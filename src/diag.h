@@ -31,6 +31,10 @@ int  diag_last(diag_item_t *out, time_t *when);
 /* boot-time self test in a background thread + event log summary */
 void diag_boot(void);
 
+/* 1 once the boot-time run has finished (the start-up screen waits
+ * for it, then shows the results with diag_last()) */
+int  diag_boot_done(void);
+
 /* reboot the recorder hardware (Pi: system reboot; simulator: the
  * application relaunches itself). Logged before going down. */
 void recorder_restart(void);

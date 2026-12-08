@@ -7,7 +7,9 @@
 #include "users.h"
 #include "export.h"
 #include "logger.h"
+#include "diag.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <math.h>
 
@@ -239,11 +241,6 @@ static void group_cb(lv_event_t *e)
 
 static lv_obj_t *lbl_alarm;
 static lv_obj_t *rs_ic;      /* Card link icon (multidrop) */
-
-static void splash_timer_cb(lv_timer_t *t)
-{
-    lv_obj_delete((lv_obj_t *)lv_timer_get_user_data(t));
-}
 
 /* ---- splash: animated pharma production line ----------------------------
  * The environment this recorder is installed in: a mixing reactor with
@@ -756,6 +753,214 @@ static void build_root(void)
 
     update_group_label();
     build_view();
+}
+
+/* ---- start-up self diagnostic -------------------------------------------
+ * After the brand splash the same overlay shows the boot self test: one
+ * row per check with PASS / WARN / FAIL. It closes by itself (soon when
+ * everything passed, later when something failed) or on a touch once the
+ * results are up. Measurement and recording already run underneath, so
+ * this screen never delays them. */
+#define BOOT_POLL_MS      150
+#define BOOT_WAIT_MAX_MS  20000   /* never wait longer than this for the test */
+#define BOOT_HOLD_OK_MS   3000    /* results stay up: all passed */
+#define BOOT_HOLD_WARN_MS 6000    /* results stay up: warning(s) only */
+#define BOOT_HOLD_BAD_MS  12000   /* results stay up: a check failed */
+#define BOOT_LIST_H       322
+
+static lv_obj_t   *boot_scr;      /* the overlay (the former splash) */
+static lv_obj_t   *boot_list;
+static lv_obj_t   *boot_foot;
+static lv_obj_t   *boot_hint;
+static lv_timer_t *boot_timer;
+static int         boot_shown;    /* results are on the screen */
+static uint32_t    boot_t0;       /* start of the current phase */
+static uint32_t    boot_hold;     /* how long the results stay */
+
+static void boot_close(void)
+{
+    if (boot_timer) { lv_timer_delete(boot_timer); boot_timer = NULL; }
+    if (boot_scr)   { lv_obj_delete(boot_scr);     boot_scr = NULL; }
+    boot_list = boot_foot = boot_hint = NULL;
+}
+
+static void boot_touch_cb(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if (boot_shown) boot_hold = 0;      /* the timer closes it on its next tick */
+}
+
+static void boot_results(void)
+{
+    diag_item_t it[DIAG_MAX];
+    int n = diag_last(it, NULL);
+    int warn = 0, fail = 0;
+
+    lv_obj_clean(boot_list);
+    lv_obj_set_flex_align(boot_list, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+    int rh = 28;                        /* shrink the rows when there are many */
+    if (n > 0 && n * rh > BOOT_LIST_H) rh = BOOT_LIST_H / n;
+
+    for (int i = 0; i < n; i++) {
+        if (it[i].status == DIAG_WARN) warn++;
+        if (it[i].status == DIAG_FAIL) fail++;
+
+        lv_obj_t *row = lv_obj_create(boot_list);
+        lv_obj_set_size(row, LV_PCT(100), rh);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *nm = lv_label_create(row);
+        lv_label_set_text(nm, it[i].name);
+        lv_obj_set_style_text_font(nm, &font_units_14, 0);
+        lv_obj_set_style_text_color(nm, COL_TEXT, 0);
+        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 0, 0);
+
+        lv_obj_t *st = lv_label_create(row);
+        lv_label_set_text(st, it[i].status == DIAG_OK   ? "PASS" :
+                              it[i].status == DIAG_WARN ? "WARN" : "FAIL");
+        lv_obj_set_style_text_font(st, &font_units_14, 0);
+        lv_obj_set_style_text_color(st,
+            it[i].status == DIAG_OK   ? COL_ACCENT :
+            it[i].status == DIAG_WARN ? COL_MUTED  : COL_ALARM_TXT, 0);
+        lv_obj_align(st, LV_ALIGN_LEFT_MID, 210, 0);
+
+        lv_obj_t *dt = lv_label_create(row);
+        lv_label_set_text(dt, it[i].detail);
+        lv_obj_set_style_text_font(dt, &font_units_12, 0);
+        lv_obj_set_style_text_color(dt, COL_MUTED, 0);
+        lv_obj_set_width(dt, 390);
+        lv_label_set_long_mode(dt, LV_LABEL_LONG_DOT);
+        lv_obj_align(dt, LV_ALIGN_LEFT_MID, 285, 0);
+
+        lv_obj_fade_in(row, 200, (uint32_t)i * 80);   /* one after another */
+    }
+
+    if (n == 0) {
+        lv_label_set_text(boot_foot, "Self test did not finish");
+        lv_obj_set_style_text_color(boot_foot, COL_ALARM_TXT, 0);
+    } else if (fail) {
+        lv_label_set_text_fmt(boot_foot, "%d of %d checks FAILED", fail, n);
+        lv_obj_set_style_text_color(boot_foot, COL_ALARM_TXT, 0);
+    } else if (warn) {
+        lv_label_set_text_fmt(boot_foot, "Passed with %d warning%s", warn,
+                              warn == 1 ? "" : "s");
+        lv_obj_set_style_text_color(boot_foot, COL_TEXT, 0);
+    } else {
+        lv_label_set_text_fmt(boot_foot, "All %d checks passed", n);
+        lv_obj_set_style_text_color(boot_foot, COL_ACCENT, 0);
+    }
+    lv_label_set_text(boot_hint, (n == 0 || fail)
+        ? "Details: Menu > Factory settings > Self diagnostic   -   touch to continue"
+        : "Touch to continue");
+
+    boot_hold = (n == 0 || fail) ? BOOT_HOLD_BAD_MS
+              : warn             ? BOOT_HOLD_WARN_MS : BOOT_HOLD_OK_MS;
+    boot_hold += (uint32_t)n * 80;      /* let the last row finish fading in */
+}
+
+static void boot_tick(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    uint32_t el = lv_tick_elaps(boot_t0);
+    if (!boot_shown) {
+        if (diag_boot_done() || el >= BOOT_WAIT_MAX_MS) {
+            boot_results();
+            boot_shown = 1;
+            boot_t0 = lv_tick_get();
+        }
+        return;
+    }
+    if (el >= boot_hold) boot_close();
+}
+
+/* turn the brand splash into the self-diagnostic screen */
+static void boot_diag_show(lv_obj_t *splash)
+{
+    lv_obj_clean(splash);               /* the plant animation goes with it */
+    boot_scr = splash;
+    lv_obj_add_flag(splash, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(splash, boot_touch_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *logo = lv_image_create(splash);
+    lv_image_set_src(logo, ui_logo_bar());
+    lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, 2);
+
+    lv_obj_t *ttl = lv_label_create(splash);
+    lv_label_set_text(ttl, "SELF DIAGNOSTIC");
+    lv_obj_set_style_text_font(ttl, &font_units_16, 0);
+    lv_obj_set_style_text_color(ttl, COL_TEXT, 0);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 12);
+
+    lv_obj_t *ml = lv_label_create(splash);
+    ui_lbl(ml, g_cfg.model);
+    lv_obj_set_style_text_font(ml, &font_units_14, 0);
+    lv_obj_set_style_text_color(ml, COL_ACCENT, 0);
+    lv_obj_align(ml, LV_ALIGN_TOP_RIGHT, -8, 13);
+
+    lv_obj_t *ln = lv_obj_create(splash);
+    lv_obj_set_size(ln, 760, 2);
+    lv_obj_set_style_bg_color(ln, COL_BORDER, 0);
+    lv_obj_set_style_bg_opa(ln, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ln, 0, 0);
+    lv_obj_set_style_radius(ln, 0, 0);
+    lv_obj_remove_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(ln, LV_ALIGN_TOP_MID, 0, 50);
+
+    boot_list = lv_obj_create(splash);
+    lv_obj_set_size(boot_list, 680, BOOT_LIST_H);
+    lv_obj_align(boot_list, LV_ALIGN_TOP_MID, 0, 64);
+    lv_obj_set_style_bg_opa(boot_list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(boot_list, 0, 0);
+    lv_obj_set_style_pad_all(boot_list, 0, 0);
+    lv_obj_set_style_pad_row(boot_list, 0, 0);
+    lv_obj_remove_flag(boot_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(boot_list, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(boot_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(boot_list, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    /* until the test has finished: spinner in the results area */
+    lv_obj_t *sp = lv_spinner_create(boot_list);
+    lv_obj_set_size(sp, 64, 64);
+    lv_obj_set_style_arc_color(sp, COL_BORDER, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(sp, COL_ACCENT, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(sp, 6, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(sp, 6, LV_PART_INDICATOR);
+    lv_obj_remove_flag(sp, LV_OBJ_FLAG_CLICKABLE);
+
+    boot_foot = lv_label_create(splash);
+    lv_label_set_text(boot_foot, "Running self test...");
+    lv_obj_set_style_text_font(boot_foot, &font_units_16, 0);
+    lv_obj_set_style_text_color(boot_foot, COL_MUTED, 0);
+    lv_obj_align(boot_foot, LV_ALIGN_BOTTOM_MID, 0, -40);
+
+    boot_hint = lv_label_create(splash);
+    lv_label_set_text(boot_hint, "");
+    lv_obj_set_style_text_font(boot_hint, &font_units_12, 0);
+    lv_obj_set_style_text_color(boot_hint, COL_MUTED, 0);
+    lv_obj_align(boot_hint, LV_ALIGN_BOTTOM_MID, 0, -16);
+
+    boot_shown = 0;
+    boot_t0    = lv_tick_get();
+    boot_timer = lv_timer_create(boot_tick, BOOT_POLL_MS, NULL);
+}
+
+static void splash_timer_cb(lv_timer_t *t)
+{
+    lv_obj_t *splash = (lv_obj_t *)lv_timer_get_user_data(t);
+    /* simulator test scripts expect the screen 3.2 s after start; they
+     * see the self-diagnostic screen only with PR40_BOOTDIAG set */
+    if (getenv("PR40_SCRIPT") && !getenv("PR40_BOOTDIAG")) {
+        lv_obj_delete(splash);
+        return;
+    }
+    boot_diag_show(splash);
 }
 
 void ui_reload(void)

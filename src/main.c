@@ -104,10 +104,9 @@ static void sd_notify_raw(const char *state) { (void)state; }
 static char  script_buf[1024];
 static char *script_pos;
 
-static void script_shot(const char *file)
+static void script_shot_obj(lv_obj_t *obj, const char *file)
 {
-    lv_draw_buf_t *snap = lv_snapshot_take(lv_screen_active(),
-                                           LV_COLOR_FORMAT_ARGB8888);
+    lv_draw_buf_t *snap = lv_snapshot_take(obj, LV_COLOR_FORMAT_ARGB8888);
     if (!snap) return;
     uint32_t w = snap->header.w, h = snap->header.h;
     FILE *f = fopen(file, "wb");
@@ -129,6 +128,11 @@ static void script_shot(const char *file)
         fclose(f);
     }
     lv_draw_buf_destroy(snap);
+}
+
+static void script_shot(const char *file)
+{
+    script_shot_obj(lv_screen_active(), file);
 }
 
 static unsigned long perf_n;
@@ -155,6 +159,8 @@ static void script_tick(lv_timer_t *t)
         perf_n = 0; perf_sum = 0; perf_max = 0;
     }
     else if (!strncmp(cmd, "shot ", 5))    script_shot(cmd + 5);
+    /* overlays (start-up self diagnostic) live on the top layer */
+    else if (!strncmp(cmd, "shottop ", 8)) script_shot_obj(lv_layer_top(), cmd + 8);
     else if (!strcmp(cmd, "wait"))         { }
     else if (!strcmp(cmd, "quit"))         exit(0);
     else if (!strncmp(cmd, "polar", 5))    scr_polar_debug(cmd);

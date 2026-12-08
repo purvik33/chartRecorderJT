@@ -16,6 +16,7 @@
 #include <windows.h>
 #else
 #include <sys/statvfs.h>
+#include <sys/timex.h>
 #include <unistd.h>
 #endif
 
@@ -53,6 +54,60 @@ static void free_space_gb(double *free_gb, double *total_gb)
         *free_gb  = (double)v.f_bavail * (double)v.f_frsize / 1e9;
         *total_gb = (double)v.f_blocks * (double)v.f_frsize / 1e9;
     }
+#endif
+}
+
+/* Battery-backed real-time clock. Without it the recorder has no valid
+ * time after a power cut until a time server answers, so a missing or
+ * unreadable clock chip is reported, never hidden.
+ *   PASS  chip answers and agrees with the system clock
+ *   WARN  chip answers but differs, or no chip while network time is in step
+ *   FAIL  chip fitted but not readable (battery / oscillator), or no chip
+ *         and no network time either */
+#define RTC_MAX_DIFF_S 60
+static void rtc_check(diag_item_t *it, int *n)
+{
+    const char *nm = "Real-time clock (RTC)";
+#ifdef _WIN32
+    add(it, n, nm, DIAG_OK, "simulator - PC clock");
+#else
+    struct timex tx;
+    memset(&tx, 0, sizeof(tx));
+    int ts = adjtimex(&tx);
+    int synced = (ts >= 0 && ts != TIME_ERROR && !(tx.status & STA_UNSYNC));
+
+    char chip[40] = "";
+    FILE *f = fopen("/sys/class/rtc/rtc0/name", "r");
+    if (!f) {
+        if (synced)
+            add(it, n, nm, DIAG_WARN,
+                "not fitted - time from the network only");
+        else
+            add(it, n, nm, DIAG_FAIL,
+                "not fitted and no network time - set the clock");
+        return;
+    }
+    if (fgets(chip, sizeof(chip), f)) chip[strcspn(chip, " \r\n")] = 0;
+    fclose(f);
+    if (!chip[0]) snprintf(chip, sizeof(chip), "rtc0");
+
+    long long epoch = -1;
+    f = fopen("/sys/class/rtc/rtc0/since_epoch", "r");
+    if (f) {
+        if (fscanf(f, "%lld", &epoch) != 1) epoch = -1;
+        fclose(f);
+    }
+    if (epoch < 0) {        /* the kernel refuses an invalid chip time */
+        add(it, n, nm, DIAG_FAIL, "%s not readable - check the battery", chip);
+        return;
+    }
+    long long diff = epoch - (long long)time(NULL);
+    if (diff < 0) diff = -diff;
+    if (diff <= RTC_MAX_DIFF_S)
+        add(it, n, nm, DIAG_OK, "%s in step with the system clock", chip);
+    else
+        add(it, n, nm, DIAG_WARN, "%s differs from system clock by %lld s",
+            chip, diff);
 #endif
 }
 
@@ -100,6 +155,9 @@ int diag_run(void)
             add(it, &n, "System clock", DIAG_FAIL,
                 "date invalid - set the clock");
     }
+
+    /* battery-backed real-time clock: fitted, readable, in step */
+    rtc_check(it, &n);
 
     /* memory allocator sanity */
     {
@@ -197,6 +255,8 @@ void diag_run_async(void)
     pthread_create(&t, NULL, diag_async_thread, NULL);
 }
 
+static volatile int boot_done_f;
+
 static void *diag_boot_thread(void *arg)
 {
     (void)arg;
@@ -207,14 +267,21 @@ static void *diag_boot_thread(void *arg)
     sleep(3);
 #endif
     diag_run();
+    boot_done_f = 1;
     return NULL;
 }
 
 void diag_boot(void)
 {
     pthread_t t;
-    pthread_create(&t, NULL, diag_boot_thread, NULL);
+    if (pthread_create(&t, NULL, diag_boot_thread, NULL) != 0) {
+        boot_done_f = 1;       /* start-up screen must not wait for it */
+        return;
+    }
+    pthread_detach(t);
 }
+
+int diag_boot_done(void) { return boot_done_f; }
 
 void recorder_restart(void)
 {
