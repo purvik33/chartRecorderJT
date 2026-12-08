@@ -13,9 +13,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=/home/rishi/recorder/build
-# Mux GPIO17 (header pin 11) to PL011 RTS0 (ALT3) so the kernel RS-485 mode
-# can hardware-time the RS-485 DE/RE line on the Card link UART.
-ExecStartPre=/usr/bin/pinctrl set 17 a3
+# RS-485 card link: UART3 on the RECORDER_PI4_BASE board. Its driver-enable
+# line (RTS3, GPIO7) is muxed by "dtoverlay=uart3,ctsrts" in config.txt
+# (written by scripts/setup-kiosk.sh), so nothing to do here.
 # Splash: release the display but leave the picture up ("-" = ignore the
 # error when no splash is running, e.g. on a restart of the service).
 ExecStartPre=-/usr/bin/plymouth deactivate

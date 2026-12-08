@@ -86,12 +86,13 @@ static uint32_t now_ms(void)
 }
 
 /* ---- RS-485 DE/RE direction control ------------------------------------
- * The card link is half-duplex RS-485 via a TTL<->485 board whose combined
- * DE+RE line is wired to GPIO17 (header pin 11). We drive it HIGH while
- * transmitting and LOW to receive - the USB adapter used to do this in
- * hardware. Uses the GPIO character device (portable across SBCs). */
+ * The card link is half-duplex RS-485 on the RECORDER_PI4_BASE board:
+ * UART3 (TX GPIO4, RX GPIO5) through an isolated transceiver whose combined
+ * DE + /RE line is on GPIO7 (header pin 26) = RTS3. HIGH = transmit, LOW =
+ * receive. Normally the kernel RS-485 mode switches it (see serial_open);
+ * the GPIO character device below is only the fallback. */
 #define DE_GPIO_CHIP "/dev/gpiochip0"   /* pinctrl-bcm2711 on the Pi 4 */
-#define DE_GPIO_LINE 17                 /* BCM GPIO17 = 40-pin header pin 11 */
+#define DE_GPIO_LINE 7                  /* BCM GPIO7 = 40-pin header pin 26 */
 
 static int de_fd = -1;                  /* line-request fd; -1 = not available */
 static int rs485_kernel = 0;            /* 1 = driver toggles RTS/DE itself */
@@ -174,12 +175,12 @@ static serial_t serial_open(const char *port, int baud)
     tio.c_cc[VTIME] = 2;   /* 200 ms read timeout */
     tcsetattr(fd, TCSANOW, &tio);
 
-    /* Prefer kernel RS-485 mode: the UART driver asserts RTS (= the DE/RE
-     * line on GPIO17) during transmit and drops it right after the last bit,
-     * with hardware timing - avoiding the userspace turnaround jitter that
-     * loses the start of the card's reply. Needs GPIO17 muxed to PL011 RTS0
-     * (ALT3), done at service start with "pinctrl set 17 a3" - see
-     * recorder.service ExecStartPre. Falls back to software GPIO DE. */
+    /* Prefer kernel RS-485 mode: the UART driver raises RTS (= the DE/RE
+     * line) during transmit and drops it right after the last bit, with
+     * hardware timing - avoiding the userspace turnaround jitter that loses
+     * the start of the card's reply. Needs the UART's RTS pin muxed:
+     * "dtoverlay=uart3,ctsrts" in config.txt puts RTS3 on GPIO7. Falls
+     * back to software GPIO DE. */
     struct serial_rs485 rs;
     memset(&rs, 0, sizeof rs);
     rs.flags = SER_RS485_ENABLED | SER_RS485_RTS_ON_SEND;
@@ -187,7 +188,7 @@ static serial_t serial_open(const char *port, int baud)
         rs485_kernel = 1;
     } else {
         rs485_kernel = 0;
-        mb_de_init();               /* software GPIO17 direction fallback */
+        mb_de_init();               /* software GPIO direction fallback */
     }
     return fd;
 }

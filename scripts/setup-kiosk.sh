@@ -16,6 +16,27 @@ echo "== 1. config.txt: no rainbow splash, no boot delay"
 grep -q "^disable_splash=1" $CONFIG || echo "disable_splash=1" >> $CONFIG
 grep -q "^boot_delay=0"     $CONFIG || echo "boot_delay=0"     >> $CONFIG
 
+echo "== 1b. config.txt: RECORDER_PI4_BASE board (RTC + two RS-485 ports)"
+# RTC DS3231 on I2C1 (0x68). RS485-1 card link = UART3 (TX GPIO4, RX GPIO5,
+# driver enable RTS3 GPIO7) -> /dev/ttyAMA3. RS485-2 Modbus out = UART5
+# (TX GPIO12, RX GPIO13) -> /dev/ttyAMA5; its enable line GPIO15 is held low
+# until the application uses that port. UART0 must be off: it would claim
+# GPIO14 / GPIO15.
+if ! grep -q "^dtoverlay=uart3,ctsrts" $CONFIG; then
+    sed -i -e "s/^enable_uart=1/enable_uart=0/" -e "/^dtoverlay=uart0/d" $CONFIG
+    cat >> $CONFIG <<'CFG'
+
+# RECORDER_PI4_BASE base board
+dtoverlay=
+dtparam=uart0=off
+dtparam=i2c_arm=on
+dtoverlay=i2c-rtc,ds3231
+dtoverlay=uart3,ctsrts
+dtoverlay=uart5
+gpio=15=op,dl
+CFG
+fi
+
 echo "== 2. cmdline.txt: silence kernel output on the display"
 for opt in "quiet" "loglevel=3" "logo.nologo" "vt.global_cursor_default=0" "consoleblank=0"; do
     grep -q "$opt" $CMDLINE || sed -i "s/$/ $opt/" $CMDLINE
