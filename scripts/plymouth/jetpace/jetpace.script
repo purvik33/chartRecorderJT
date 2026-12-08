@@ -1,0 +1,23 @@
+# JETPACE boot splash: white screen, red logo in the centre.
+# Shown from the moment the display driver is up until the recorder
+# application takes the screen (it quits Plymouth with --retain-splash,
+# so this picture stays until the first application frame).
+
+Window.SetBackgroundTopColor(1, 1, 1);
+Window.SetBackgroundBottomColor(1, 1, 1);
+
+logo.image  = Image("logo.png");
+logo.sprite = Sprite(logo.image);
+logo.sprite.SetX(Window.GetX() + Window.GetWidth()  / 2 - logo.image.GetWidth()  / 2);
+logo.sprite.SetY(Window.GetY() + Window.GetHeight() / 2 - logo.image.GetHeight() / 2);
+logo.sprite.SetZ(10);
+
+# no text on the splash: boot messages, prompts and status stay hidden
+fun message_callback(text) { }
+fun display_message_callback(text) { }
+fun hide_message_callback(text) { }
+fun update_status_callback(status) { }
+Plymouth.SetMessageFunction(message_callback);
+Plymouth.SetDisplayMessageFunction(display_message_callback);
+Plymouth.SetHideMessageFunction(hide_message_callback);
+Plymouth.SetUpdateStatusFunction(update_status_callback);

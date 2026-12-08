@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=JETPACE
+Description=JETPACE logo on a white background, shown while the recorder starts
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/jetpace
+ScriptFile=/usr/share/plymouth/themes/jetpace/jetpace.script

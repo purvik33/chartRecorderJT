@@ -26,6 +26,9 @@ const ui_theme_t *ui_theme(void);
 #define COL_ALARM     lv_color_hex(ui_theme()->alarm)
 #define COL_ALARM_TXT lv_color_hex(ui_theme()->alarm_txt)
 #define COL_ALARM_BG  lv_color_hex(ui_theme()->alarm_bg)
+/* warnings: yellow on the dark themes, a darker yellow on the light one
+ * so it stays readable on a near-white background */
+#define COL_WARN      lv_color_hex(ui_theme()->bg > 0x808080 ? 0xB58900 : 0xFFD21F)
 
 /* Montserrat with engineering symbols: degree, squared, cubed, micro,
  * ohm (generated from the SVG-source TTF via lv_font_conv) */

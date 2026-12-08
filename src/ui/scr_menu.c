@@ -1317,7 +1317,7 @@ static void diag_fill(int animate)
         lv_obj_set_style_text_font(st, &font_units_14, 0);
         lv_obj_set_style_text_color(st,
             it[i].status == DIAG_OK   ? COL_ACCENT :
-            it[i].status == DIAG_WARN ? COL_MUTED  : COL_ALARM_TXT, 0);
+            it[i].status == DIAG_WARN ? COL_WARN   : COL_ALARM_TXT, 0);
         lv_obj_align(st, LV_ALIGN_LEFT_MID, 210, 0);
 
         lv_obj_t *dt = lv_label_create(row);

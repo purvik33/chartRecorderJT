@@ -1,6 +1,10 @@
 [Unit]
 Description=Paperless recorder UI (kiosk)
-After=systemd-user-sessions.service
+After=systemd-user-sessions.service plymouth-start.service
+# Boot splash hand-over: keep the JETPACE splash on the screen until the
+# recorder has drawn its first frame. plymouth-quit must wait for us,
+# otherwise it blanks the screen before the recorder starts.
+Before=plymouth-quit.service plymouth-quit-wait.service
 # Never give up restarting: by default systemd stops trying after 5 quick
 # failures (e.g. the display not ready yet at power-up) and the recorder
 # would then stay off until someone reboots it.
@@ -12,7 +16,12 @@ WorkingDirectory=/home/rishi/recorder/build
 # Mux GPIO17 (header pin 11) to PL011 RTS0 (ALT3) so the kernel RS-485 mode
 # can hardware-time the RS-485 DE/RE line on the Card link UART.
 ExecStartPre=/usr/bin/pinctrl set 17 a3
+# Splash: release the display but leave the picture up ("-" = ignore the
+# error when no splash is running, e.g. on a restart of the service).
+ExecStartPre=-/usr/bin/plymouth deactivate
 ExecStart=/home/rishi/recorder/build/recorder_ui /dev/dri/by-path/platform-gpu-card /dev/input/by-id/usb-Weida_Hi-Tech_CoolTouchR_System-event-if00
+# Splash: end the splash daemon once the recorder owns the screen.
+ExecStartPost=-/bin/sh -c 'sleep 3; /usr/bin/plymouth quit --retain-splash'
 Restart=always
 RestartSec=2
 # Software watchdog: the recorder sends a heartbeat every 10 s from its

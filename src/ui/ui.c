@@ -827,7 +827,7 @@ static void boot_results(void)
         lv_obj_set_style_text_font(st, &font_units_14, 0);
         lv_obj_set_style_text_color(st,
             it[i].status == DIAG_OK   ? COL_ACCENT :
-            it[i].status == DIAG_WARN ? COL_MUTED  : COL_ALARM_TXT, 0);
+            it[i].status == DIAG_WARN ? COL_WARN   : COL_ALARM_TXT, 0);
         lv_obj_align(st, LV_ALIGN_LEFT_MID, 210, 0);
 
         lv_obj_t *dt = lv_label_create(row);
@@ -850,7 +850,7 @@ static void boot_results(void)
     } else if (warn) {
         lv_label_set_text_fmt(boot_foot, "Passed with %d warning%s", warn,
                               warn == 1 ? "" : "s");
-        lv_obj_set_style_text_color(boot_foot, COL_TEXT, 0);
+        lv_obj_set_style_text_color(boot_foot, COL_WARN, 0);
     } else {
         lv_label_set_text_fmt(boot_foot, "All %d checks passed", n);
         lv_obj_set_style_text_color(boot_foot, COL_ACCENT, 0);
