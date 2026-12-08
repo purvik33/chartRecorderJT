@@ -46,4 +46,8 @@ int update_fetch_repo_file(const char *repo, const char *dir,
                            const char *suffix, const char *outfile,
                            char *name, int name_n, char *err, int err_n);
 
+/* rollback support (see apply_thread): */
+void update_note_healthy(void);   /* every healthy watchdog beat */
+void update_boot_note(void);      /* once at start, after the event log is up */
+
 #endif

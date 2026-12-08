@@ -8,6 +8,7 @@
 #include "config.h"
 #include "events.h"
 #include "version.h"
+#include "crypto.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -21,6 +22,7 @@
 #define UPD_ASSET "recorder_ui.exe"
 #else
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #define popen_c  popen
 #define pclose_c pclose
@@ -144,6 +146,51 @@ static void auth_arg(char *buf, int n)
  * (each asset object carries "url":".../releases/assets/ID" followed
  * by its "name") - downloading via that url with Accept:
  * application/octet-stream works for public AND private repos */
+static const char *json_str(const char *p, const char *key, char *out, int n);
+
+/* SHA-256 GitHub publishes for the release asset ("digest": "sha256:..."),
+ * empty when the release does not carry one (older releases) */
+static char asset_digest[65];
+static void find_asset_digest(const char *body)
+{
+    asset_digest[0] = 0;
+    const char *p = body;
+    char nm[64];
+    while ((p = json_str(p, "name", nm, sizeof(nm))) != NULL) {
+        if (strcmp(nm, UPD_ASSET)) continue;
+        /* the digest belongs to this asset only if it comes before the
+         * asset's last field (browser_download_url) */
+        const char *end = strstr(p, "browser_download_url");
+        char dg[80];
+        const char *q = json_str(p, "digest", dg, sizeof(dg));
+        if (q && (!end || q < end) && !strncmp(dg, "sha256:", 7) &&
+            strlen(dg) == 71)
+            memcpy(asset_digest, dg + 7, 65);
+        return;
+    }
+}
+
+/* SHA-256 of a whole file as 64 hex chars; -1 = cannot read */
+static int file_sha256_hex(const char *path, char hex[65])
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return -1; }
+    unsigned char *buf = malloc((size_t)n);
+    if (!buf) { fclose(f); return -1; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) { free(buf); return -1; }
+    unsigned char d[32];
+    sha256(buf, (size_t)n, d);
+    free(buf);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
+    return 0;
+}
+
 static void find_asset_url(const char *body)
 {
     asset_url[0] = 0;
@@ -427,6 +474,7 @@ static void *check_thread(void *a)
     }
 
     find_asset_url(body);
+    find_asset_digest(body);
 
     long remote = ver_num(latest_tag), local = ver_num(FW_VERSION);
     if (remote < 0) {
@@ -491,6 +539,20 @@ static void *apply_thread(void *a)
         return NULL;
     }
 
+    /* integrity: the file must be exactly what the release published */
+    int hash_checked = 0;
+    if (asset_digest[0]) {
+        char hx[65];
+        if (file_sha256_hex("recorder_ui.update", hx) != 0 ||
+            strcmp(hx, asset_digest)) {
+            remove("recorder_ui.update");
+            set_msg("Download corrupt (check sum does not match) - try again");
+            st = UPD_ERROR;
+            return NULL;
+        }
+        hash_checked = 1;
+    }
+
     /* swap: running binary -> .bak, update -> binary */
 #ifdef _WIN32
     if (!GetModuleFileNameA(NULL, self, sizeof(self))) {
@@ -514,18 +576,61 @@ static void *apply_thread(void *a)
         return NULL;
     }
     self[sl] = 0;
+
+    /* it must be a program for THIS machine: same executable format,
+     * word size, byte order and processor as the running one */
+    {
+        unsigned char a[20], b[20];
+        FILE *fa = fopen("recorder_ui.update", "rb");
+        FILE *fb = fopen(self, "rb");
+        int ok = fa && fb && fread(a, 1, 20, fa) == 20 && fread(b, 1, 20, fb) == 20 &&
+                 !memcmp(a, "\x7f" "ELF", 4) && a[4] == b[4] && a[5] == b[5] &&
+                 a[18] == b[18] && a[19] == b[19];
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+        if (!ok) {
+            remove("recorder_ui.update");
+            set_msg("Download is not a recorder program for this unit");
+            st = UPD_ERROR;
+            return NULL;
+        }
+    }
+
+    /* Swap that survives a power cut at any moment:
+     *  1. the new file is executable and on the medium BEFORE it goes live
+     *  2. the old program stays reachable as recorder_ui.bak (hard link)
+     *  3. one rename replaces the program in a single step - there is never
+     *     a moment without a runnable recorder_ui
+     *  4. update.pending arms the rollback: scripts/recorder-rollback.sh
+     *     (run before every start) puts .bak back if the new program fails
+     *     to start three times; the program removes the file once it has
+     *     run normally for two minutes (update_note_healthy). */
+    int fd = open("recorder_ui.update", O_RDONLY);
+    int ok = fd >= 0 && fchmod(fd, 0755) == 0 && fsync(fd) == 0;
+    if (fd >= 0) close(fd);
     remove("recorder_ui.bak");
-    if (rename(self, "recorder_ui.bak") != 0 ||
-        rename("recorder_ui.update", self) != 0 ||
-        chmod(self, 0755) != 0) {
+    if (!ok || link(self, "recorder_ui.bak") != 0 ||
+        rename("recorder_ui.update", self) != 0) {
         set_msg("Install failed while swapping files");
         st = UPD_ERROR;
         return NULL;
     }
+    {
+        FILE *pf = fopen("update.pending", "w");
+        if (pf) {
+            fputs("0\n", pf);
+            fflush(pf);
+            fsync(fileno(pf));
+            fclose(pf);
+        }
+        int dfd = open(".", O_RDONLY);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+    }
 #endif
 
-    event_log("SYSTEM", "Software updated %s -> %s; restarting",
-              FW_VERSION, latest_tag);
+    event_log("SYSTEM", "Software updated %s -> %s (%s); restarting",
+              FW_VERSION, latest_tag,
+              hash_checked ? "check sum verified" : "release has no check sum");
     set_msg("Installed %s - restarting", latest_tag);
     st = UPD_RESTARTING;
 
@@ -546,6 +651,34 @@ static void *apply_thread(void *a)
     exit(0);   /* systemd Restart=always relaunches the new binary */
 #endif
     return NULL;
+}
+
+/* called with every healthy watchdog beat (every 10 s): after two minutes of
+ * normal running the new program is accepted and the rollback disarmed */
+void update_note_healthy(void)
+{
+    static int beats, done;
+    if (done || ++beats < 12) return;
+    done = 1;
+    FILE *f = fopen("update.pending", "r");
+    if (!f) return;
+    fclose(f);
+    remove("update.pending");
+    event_log("SYSTEM", "Software %s runs normally after the update "
+              "(previous version kept as recorder_ui.bak)", FW_VERSION);
+}
+
+/* at start: report a rollback done by scripts/recorder-rollback.sh */
+void update_boot_note(void)
+{
+    FILE *f = fopen("update.rolledback", "r");
+    if (!f) return;
+    char why[80] = "";
+    if (fgets(why, sizeof(why), f)) why[strcspn(why, "\r\n")] = 0;
+    fclose(f);
+    remove("update.rolledback");
+    event_log("SYSTEM", "Software update ROLLED BACK to %s: the new version "
+              "did not start (%s)", FW_VERSION, why);
 }
 
 void update_check_async(void)

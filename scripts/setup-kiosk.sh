@@ -81,6 +81,7 @@ else
     echo "   or copy the binary to /opt/recorder/recorder_ui manually."
 fi
 cp "$APPDIR/scripts/recorder.service" /etc/systemd/system/
+install -m 755 "$APPDIR/scripts/recorder-rollback.sh" /usr/local/sbin/recorder-rollback
 systemctl daemon-reload
 systemctl enable recorder.service
 

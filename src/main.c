@@ -12,6 +12,7 @@
 #include "email.h"
 #include "diag.h"
 #include "cardfw.h"
+#include "update.h"
 #include "ui/ui.h"
 #include <time.h>
 #include <signal.h>
@@ -230,6 +231,7 @@ int main(int argc, char **argv)
 
     event_log("SYSTEM", "Recorder started (%s)",
               g_cfg.source == SRC_MODBUS ? "input cards" : "demo mode");
+    update_boot_note();   /* a rolled-back software update goes in the log */
     atexit(recorder_stop_log);
     signal(SIGTERM, on_term);
     signal(SIGINT,  on_term);
@@ -297,6 +299,7 @@ int main(int argc, char **argv)
             int ca = hb_age(HB_COMM), la = hb_age(HB_LOGGER);
             if (ca < HB_STALL_S && la < HB_STALL_S) {
                 sd_notify_raw("WATCHDOG=1");
+                update_note_healthy();
             } else if (!stall_told) {
                 stall_told = 1;
                 fprintf(stderr, "recorder: %s thread silent for %d s - "

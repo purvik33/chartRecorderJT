@@ -19,6 +19,9 @@ WorkingDirectory=/home/rishi/recorder/build
 # Splash: release the display but leave the picture up ("-" = ignore the
 # error when no splash is running, e.g. on a restart of the service).
 ExecStartPre=-/usr/bin/plymouth deactivate
+# Software update rollback: if a new program fails to start 3 times in a row,
+# the previous one (recorder_ui.bak) is put back (scripts/recorder-rollback.sh).
+ExecStartPre=-/usr/local/sbin/recorder-rollback /home/rishi/recorder/build
 ExecStart=/home/rishi/recorder/build/recorder_ui /dev/dri/by-path/platform-gpu-card /dev/input/by-id/usb-Weida_Hi-Tech_CoolTouchR_System-event-if00
 # Splash: end the splash daemon once the recorder owns the screen.
 ExecStartPost=-/bin/sh -c 'sleep 3; /usr/bin/plymouth quit --retain-splash'
