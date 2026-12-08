@@ -3,6 +3,7 @@
  * bounded timeouts on every socket, requests handled one at a time
  * (LAN dashboard traffic; a slow client is cut off by SO_SNDTIMEO,
  * never stalling the recorder). */
+#include "cardfw.h"
 #include "webserver.h"
 #include "config.h"
 #include "data_model.h"
@@ -1345,6 +1346,11 @@ static void cfg_set(const char *k, const char *v)
      * (e.g. a new PIN) - refuse any control character outright */
     for (const char *p = v; *p; p++)
         if ((unsigned char)*p < 0x20 || *p == 0x7f) return;
+    /* the card bus belongs to the card loader while it runs */
+    if (cardfw_state() == CF_INSTALLING &&
+        (!strcmp(k, "baud") || !strcmp(k, "port") || !strcmp(k, "cards") ||
+         !strcmp(k, "slave_base") || !strcmp(k, "source")))
+        return;
     if (!strncmp(k, "net_", 4))  g_net_dirty  = 1;
     if (!strncmp(k, "wifi_", 5)) g_wifi_dirty = 1;
     if (0) {}
@@ -1404,7 +1410,7 @@ static void cfg_set(const char *k, const char *v)
     else if (!strncmp(k, "user", 4) && k[4] >= '0' && k[4] <= '7' && k[5] == '_') {
         cfr_user_t *u = &g_cfg.users[k[4] - '0'];
         const char *f = k + 6;
-        if (!strcmp(f, "name"))      { SETSTR(u->name, v); clean_field(u->name); }
+        if (!strcmp(f, "name"))      { if (*v || k[4] != '0') { SETSTR(u->name, v); clean_field(u->name); } }
         else if (!strcmp(f, "role"))   u->role   = clampi(atoi(v), 0, 3);
         else if (!strcmp(f, "active")) u->active = atoi(v) ? 1 : 0;
         else if (!strcmp(f, "expiry")) u->pin_expiry = clampi(atoi(v), 0, 3650);

@@ -420,6 +420,8 @@ int mb_service_write_verify(int slave, int addr, uint16_t val)
  * to drain, then re-inits its UART at the new rate — so all cards are
  * programmed first, then our own port follows. The whole sequence runs
  * under bus_mtx so the poll thread can't interleave. */
+static volatile int upd_slave;      /* (defined below: card loader) */
+
 int comm_bus_baud_change(int new_baud, char *report, int rep_n)
 {
     static const struct { int baud; uint16_t code; } tab[] = {
@@ -440,8 +442,14 @@ int comm_bus_baud_change(int new_baud, char *report, int rep_n)
     if (bus == SERIAL_BAD) {
         pthread_mutex_unlock(&bus_mtx);
         if (report)
-            snprintf(report, rep_n, "No card link - recorder port"
-                                    " rate changed only");
+            snprintf(report, rep_n, "No card link - baud rate NOT changed");
+        return -1;
+    }
+    if (upd_slave) {
+        pthread_mutex_unlock(&bus_mtx);
+        if (report)
+            snprintf(report, rep_n, "A card firmware update is running - "
+                                    "baud rate NOT changed");
         return -1;
     }
 
@@ -453,15 +461,24 @@ int comm_bus_baud_change(int new_baud, char *report, int rep_n)
             mb_write_reg(bus, slave, REG_COMM_SAVE, 1221) == 0)
             programmed |= 1 << card;
     }
+    if (!programmed) {
+        /* no card took the new rate: the bus stays as it was */
+        pthread_mutex_unlock(&bus_mtx);
+        if (report)
+            snprintf(report, rep_n, "No card accepted the new rate - "
+                                    "baud rate NOT changed");
+        return -1;
+    }
 
     /* phase 2: let the cards re-init, then reopen our port to match */
     msleep(200);
     serial_close(bus);
     bus = serial_open(g_cfg.port, new_baud);
     if (bus == SERIAL_BAD) {
+        /* the cards already run the new rate - keep it, report 0 verified */
         pthread_mutex_unlock(&bus_mtx);
-        if (report) snprintf(report, rep_n, "Port re-open failed");
-        return -1;
+        if (report) snprintf(report, rep_n, "Recorder port re-open failed");
+        return 0;
     }
 
     /* phase 3: verify each card answers at the new rate */

@@ -75,13 +75,24 @@ static void alarm_fmt_row(alarm_row_t *row, const alarm_evt_t *e,
  * it - blocking SD-card I/O) */
 static void alarm_write_row(const alarm_row_t *row)
 {
-    FILE *chk = fopen(row->path, "r");
+    /* a power cut can leave the last row without its line break: end that
+     * torn row first, or this row is glued onto it (the torn row's time and
+     * a garbage tag win, the real row is lost) - same repair as events.c */
+    FILE *chk = fopen(row->path, "rb");
     int new_file = (chk == NULL);
-    if (chk) fclose(chk);
+    int torn = 0;
+    if (chk) {
+        if (fseek(chk, -1, SEEK_END) == 0) {
+            int c = fgetc(chk);
+            torn = (c != EOF && c != '\n');
+        }
+        fclose(chk);
+    }
 
     FILE *f = fopen(row->path, "a");
     if (!f) { storage_note(STORE_ALARM, 0); return; }
     int ok = 1;
+    if (torn && fputs("\n", f) < 0) ok = 0;
     if (new_file &&
         fprintf(f, "timestamp,channel,tag,type,event,value\n") < 0) ok = 0;
     if (fputs(row->line, f) < 0) ok = 0;

@@ -270,6 +270,7 @@ static void logger_atexit(void)
  * no battery clock, so after a power cut with no time server it may start at
  * an old date and every new record would be stamped wrong. */
 #ifndef _WIN32
+static time_t file_last_stamp(const char *path);
 static time_t newest_sample_time(void)
 {
     DIR *dp = opendir("logs");
@@ -288,6 +289,12 @@ static time_t newest_sample_time(void)
 
     char path[64];
     snprintf(path, sizeof(path), "logs/%s", best);
+    return file_last_stamp(path);
+}
+
+/* time of the last row in one record file, 0 = no file / no rows */
+static time_t file_last_stamp(const char *path)
+{
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     if (fseek(f, 0, SEEK_END) == 0) {
@@ -311,6 +318,7 @@ static time_t newest_sample_time(void)
 }
 #else
 static time_t newest_sample_time(void) { return 0; }
+static time_t file_last_stamp(const char *path) { (void)path; return 0; }
 #endif
 
 /* Retention: remove day-based log files (logs/YYYY-MM-DD.csv,
@@ -436,7 +444,18 @@ static void disk_ensure_space(const char *today_str)
     while (freemb >= 0 && freemb < DISK_MIN_FREE_MB && guard-- > 0) {
         char ds[11], p[300];
         if (!oldest_log_date(today_str, ds)) break;   /* nothing older to drop */
-        snprintf(p, sizeof(p), "logs/%s.csv", ds);        remove(p);
+        snprintf(p, sizeof(p), "logs/%s.csv", ds);
+        if (remove(p) != 0) {
+            /* the same "oldest" day would come back on every pass and fill
+             * the event log with deletes that never happen */
+            static int told;
+            if (!told) {
+                told = 1;
+                event_log("SYSTEM", "Storage full and %s cannot be deleted "
+                          "- check the data disk", p);
+            }
+            break;
+        }
         snprintf(p, sizeof(p), "logs/sum-%s.csv", ds);    remove(p);
         snprintf(p, sizeof(p), "logs/events-%s.csv", ds); remove(p);
         snprintf(p, sizeof(p), "logs/alarms-%s.csv", ds); remove(p);
@@ -454,6 +473,8 @@ static void disk_ensure_space(const char *t) { (void)t; }
  * 5-minute interval at 10:05:00, 10:10:00, ... The stored timestamp
  * is the boundary itself, so the CSV rows line up exactly. */
 static time_t last_written;   /* boundary of the newest stored row */
+static char   file_day[11];   /* day file the logger writes into      */
+static time_t file_last;      /* newest row in that file               */
 
 /* wake just after the next whole second: at a 1 s interval a plain 1000 ms
  * sleep drifts and every few minutes skips a second */
@@ -510,15 +531,40 @@ static void *logger_thread(void *arg)
             snprintf(today_str, sizeof(today_str), "%04d-%02d-%02d",
                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
             time_t stamp = now - (sod % iv);  /* the boundary */
-            if (stamp <= last_written) {
-                /* the clock went back: writing now would duplicate or put
-                 * rows out of order. Hold until time passes the last row. */
+            if (strcmp(today_str, file_day)) {   /* new day file */
+                char fp[32];
+                snprintf(fp, sizeof(fp), "logs/%s.csv", today_str);
+                memcpy(file_day, today_str, sizeof(file_day));
+                file_last = file_last_stamp(fp);
+            }
+            if (stamp <= file_last) {
+                /* the clock went back inside a day file that already holds
+                 * later rows: writing now would duplicate them or put rows
+                 * out of order. Hold until time passes that file's last
+                 * row (at most the rest of that day). */
                 if (!clk_suspect) {
                     clk_suspect = 1;
                     event_log("SYSTEM", "CLOCK FAULT: system time is before the "
                               "last stored sample - logging held");
                 }
                 continue;
+            }
+            /* A clock that was once ahead (e.g. set a year too far, then
+             * corrected) used to hold ALL logging until real time caught up
+             * with the newest row. Rows are kept per day file, so only the
+             * file being written has to stay in order: log on, and say so. */
+            if (stamp <= last_written) {
+                static time_t noted;
+                if (noted != last_written) {
+                    noted = last_written;
+                    struct tm lt;
+                    loc_time(&last_written, &lt);
+                    event_log("SYSTEM", "Clock is earlier than stored data "
+                              "(newest row %04d-%02d-%02d %02d:%02d) - logging "
+                              "continues; check the date and time",
+                              lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                              lt.tm_hour, lt.tm_min);
+                }
             }
             if (clk_suspect) {
                 clk_suspect = 0;
@@ -528,7 +574,10 @@ static void *logger_thread(void *arg)
             disk_ensure_space(today_str);     /* free space before writing */
             int ok = (write_sample(stamp, iv) == 0);
             pthread_mutex_unlock(&lg_mx);
-            if (ok) last_written = stamp;
+            if (ok) {
+                file_last = stamp;
+                if (stamp > last_written) last_written = stamp;
+            }
             /* one failed row can be a glitch; two in a row is a fault */
             write_fail = ok ? 0 : write_fail + 1;
             if (ok || write_fail >= 2) storage_note(STORE_DATA, ok);

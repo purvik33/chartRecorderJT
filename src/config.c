@@ -210,6 +210,7 @@ void config_load(void)
     if (g_cfg.cards > GROUP_COUNT) g_cfg.cards = GROUP_COUNT;
 
     if (g_cfg.slave_base < 1) g_cfg.slave_base = 1;
+    if (g_cfg.slave_base > 248 - g_cfg.cards) g_cfg.slave_base = 248 - g_cfg.cards;
 
     if (g_cfg.func != 3 && g_cfg.func != 4) g_cfg.func = 4;
 
@@ -341,7 +342,11 @@ int config_save(void)
     fprintf(f, "pin_expiry_days=%d\n", g_cfg.pin_expiry_days);
     for (int i = 0; i < 8; i++) {
         cfr_user_t *u = &g_cfg.users[i];
-        if (!u->name[0]) continue;
+        /* slot 1 is the permanent super admin: a blank name must never drop
+         * it from the file (the next start would bring back the factory PIN) */
+        if (i == 0 && !u->name[0]) strcpy(u->name, "SUPER ADMIN");
+        /* a blanked account is deleted: inactive now, not only after a restart */
+        if (!u->name[0]) { u->active = 0; continue; }
         fprintf(f, "u%d_name=%s\nu%d_pin=%s\nu%d_role=%d\nu%d_active=%d\n"
                    "u%d_pin_set=%d\nu%d_expiry=%d\n",
                 i + 1, u->name, i + 1, u->pin, i + 1, u->role,

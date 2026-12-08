@@ -14,6 +14,8 @@
 
 #define CF_MAX_CARDS  5
 #define CF_FILE       "card_fw.jfw"     /* downloaded file, working directory */
+#define CF_DL         "card_fw.jfw.dl"  /* download in progress; becomes CF_FILE
+                                           only once it has passed the check */
 #define CF_REPO_DIR   "card_firmware"   /* folder of the repository        */
 #define CF_FILE_MAX   65536             /* firmware area of the card: 56304 */
 
@@ -130,30 +132,55 @@ static void *check_thread(void *a)
     set_text(head, sizeof(head), "Looking for card firmware on %s ...",
              local ? "this recorder" : "the update server");
     file_len = 0;
+    int stored = 0;   /* 1 = server unreachable, the last good file is used */
 
     if (local) {
         if (load_file(local, err, sizeof(err)) != 0) goto fail;
     } else {
         /* 1. a file pushed into the folder card_firmware of the repository,
          * 2. else a file attached to one of its releases */
-        int r = update_fetch_repo_file(repo, CF_REPO_DIR, ".jfw", CF_FILE,
+        remove(CF_DL);
+        int r = update_fetch_repo_file(repo, CF_REPO_DIR, ".jfw", CF_DL,
                                        name, sizeof(name), err, sizeof(err));
-        if (r < 0) goto fail;
         if (r > 0 &&
-            update_fetch_asset(repo, ".jfw", CF_FILE, name, sizeof(name),
+            update_fetch_asset(repo, ".jfw", CF_DL, name, sizeof(name),
                                tag, sizeof(tag), err, sizeof(err)) != 0) {
             snprintf(err, sizeof(err),
                      "No card firmware (.jfw) on github.com/%s: neither in"
                      " the folder %s nor on a release", repo, CF_REPO_DIR);
+            r = -2;   /* server answered, but has no file */
+        }
+        if (r == 0) {
+            /* a new download replaces the stored file only once it has
+             * passed the image check - a bad download never destroys the
+             * last good one */
+            if (load_file(CF_DL, err, sizeof(err)) != 0) {
+                remove(CF_DL);
+                goto fail;
+            }
+            remove(CF_FILE);
+            rename(CF_DL, CF_FILE);
+        } else if (r == -1) {
+            /* server not reachable: fall back to the last good download */
+            char e2[160];
+            remove(CF_DL);
+            if (load_file(CF_FILE, e2, sizeof(e2)) != 0) goto fail;
+            stored = 1;
+            name[0] = tag[0] = 0;
+        } else {
+            remove(CF_DL);
             goto fail;
         }
-        if (load_file(CF_FILE, err, sizeof(err)) != 0) goto fail;
     }
 
     ver_str(file_ver, v1, sizeof(v1));
     if (local)
         set_text(head, sizeof(head),
                  "Card firmware %s from a file on this recorder", v1);
+    else if (stored)
+        set_text(head, sizeof(head),
+                 "Update server not reachable - card firmware %s from the"
+                 " last download stored on this recorder", v1);
     else
         set_text(head, sizeof(head),
                  "Card firmware %s on the server (%s%s%s)",

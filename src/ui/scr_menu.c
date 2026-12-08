@@ -178,6 +178,28 @@ static const int poll_vals[]     = { 100, 150, 200, 250, 500, 1000 };
 static const int interval_vals[] = { 1, 2, 5, 10, 30, 60, 300, 600, 900,
                                      1800, 3600 };
 #define INTERVAL_N ((int)(sizeof(interval_vals) / sizeof(interval_vals[0])))
+#define NVALS(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A setting can hold a value that is not in its choice list (set from the
+ * web page, over Modbus or in recorder.ini). The list then gets one extra
+ * last choice showing that value, selected, so opening the page and
+ * pressing Save never changes the setting behind the operator's back. */
+static void dd_keep(lv_obj_t *dd, const int *vals, int n, int cur,
+                    const char *fmt)
+{
+    for (int i = 0; i < n; i++)
+        if (vals[i] == cur) { lv_dropdown_set_selected(dd, (uint32_t)i); return; }
+    char t[48];
+    snprintf(t, sizeof(t), fmt, cur);
+    lv_dropdown_add_option(dd, t, LV_DROPDOWN_POS_LAST);
+    lv_dropdown_set_selected(dd, (uint32_t)n);
+}
+/* the value chosen; the extra choice (index n) = keep cur */
+static int dd_val(lv_obj_t *dd, const int *vals, int n, int cur)
+{
+    uint32_t s = lv_dropdown_get_selected(dd);
+    return s < (uint32_t)n ? vals[s] : cur;
+}
 
 /* ---- keyboard ---------------------------------------------------------- */
 
@@ -1167,19 +1189,37 @@ static void comm_save_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
     int old_baud = g_cfg.baud;
-    int new_baud = baud_vals[lv_dropdown_get_selected(dd_baud)];
+    int new_baud = dd_val(dd_baud, baud_vals, NVALS(baud_vals), old_baud);
+
+    /* the bus belongs to the card loader while it runs */
+    if (cardfw_state() == CF_INSTALLING) {
+        lv_label_set_text(lbl_commres, "Card firmware update running - "
+                          "settings NOT saved; try again when it is done");
+        lv_obj_set_style_text_color(lbl_commres, COL_ALARM_TXT, 0);
+        return;
+    }
 
     /* apply everything except the baud first, so the card programming
      * below runs with the just-entered card count / slave base */
     g_cfg.source     = (int)lv_dropdown_get_selected(dd_src);
     strncpy(g_cfg.port, lv_textarea_get_text(ta_port), sizeof(g_cfg.port) - 1);
     g_cfg.cards      = (int)lv_dropdown_get_selected(dd_cards) + 1;
-    g_cfg.slave_base = atoi(lv_textarea_get_text(ta_slave));
+    {
+        /* Modbus addresses are 1..247 and every fitted card needs one */
+        int sb = atoi(lv_textarea_get_text(ta_slave));
+        if (sb < 1) sb = 1;
+        if (sb > 248 - g_cfg.cards) sb = 248 - g_cfg.cards;
+        g_cfg.slave_base = sb;
+        char t[8];
+        snprintf(t, sizeof(t), "%d", sb);
+        lv_textarea_set_text(ta_slave, t);
+    }
     g_cfg.func       = lv_dropdown_get_selected(dd_func) == 0 ? 3 : 4;
     g_cfg.reg_base   = atoi(lv_textarea_get_text(ta_regbase));
     g_cfg.fmt        = (int)lv_dropdown_get_selected(dd_fmt);
     g_cfg.word_order = (int)lv_dropdown_get_selected(dd_order);
-    g_cfg.poll_ms    = poll_vals[lv_dropdown_get_selected(dd_poll)];
+    g_cfg.poll_ms    = dd_val(dd_poll, poll_vals, NVALS(poll_vals),
+                              g_cfg.poll_ms);
 
     /* baud change: reprogram all fitted cards, then follow with our
      * own port - one action changes the whole bus */
@@ -1200,6 +1240,13 @@ static void comm_save_cb(lv_event_t *e)
             lv_obj_set_style_text_color(lbl_commres, COL_ALARM_TXT, 0);
             event_log("CONFIG", "Bus baud change %d -> %d failed: %s",
                       old_baud, new_baud, rep);
+            new_baud = old_baud;   /* cards still run the old rate */
+            {
+                uint32_t k = (uint32_t)NVALS(baud_vals);   /* extra choice */
+                for (int i = 0; i < NVALS(baud_vals); i++)
+                    if (baud_vals[i] == old_baud) k = (uint32_t)i;
+                lv_dropdown_set_selected(dd_baud, k);
+            }
         }
     } else if (lbl_commres) {
         lv_label_set_text(lbl_commres, "Settings saved");
@@ -1225,6 +1272,7 @@ static void build_comm_form(void)
     ta_port  = form_ta(form_row("Port"), g_cfg.port);
     dd_baud  = form_dd(form_row("Baud rate"),
                        "9600\n19200\n38400\n57600\n115200", bsel);
+    dd_keep(dd_baud, baud_vals, NVALS(baud_vals), g_cfg.baud, "%d (current)");
     dd_cards = form_dd(form_row("Cards fitted"), "1\n2\n3\n4\n5",
                        g_cfg.cards - 1);
     snprintf(b, sizeof(b), "%d", g_cfg.slave_base);
@@ -1247,6 +1295,8 @@ static void build_comm_form(void)
     dd_poll  = form_dd(form_row("Refresh rate"),
                        "100 ms (fastest)\n150 ms\n200 ms\n250 ms\n500 ms\n1 second",
                        psel);
+    dd_keep(dd_poll, poll_vals, NVALS(poll_vals), g_cfg.poll_ms,
+            "%d ms (current)");
     page_save_button(LV_SYMBOL_SAVE "  Save", comm_save_cb);
 
     lbl_commres = lv_label_create(panel);
@@ -1716,12 +1766,9 @@ static void acc_load(void)
                              (uint32_t)(u->role >= 0 && u->role <= 3
                                         ? u->role : 0));
     lv_dropdown_set_selected(dd_accact, u->active ? 0 : 1);
-    {
-        int ei = 0;
-        for (int k = 0; k < 6; k++)
-            if (acc_exp_vals[k] == u->pin_expiry) { ei = k; break; }
-        lv_dropdown_set_selected(dd_accexp, (uint32_t)ei);
-    }
+    lv_dropdown_set_options(dd_accexp, "Global default\n30 days\n60 days\n90 days\n180 days\n365 days");
+    dd_keep(dd_accexp, acc_exp_vals, NVALS(acc_exp_vals), u->pin_expiry,
+            "%d days (current)");
 
     /* slot 1 is the permanent administrator - can't be demoted or
      * disabled, so a lockout is impossible */
@@ -1763,8 +1810,10 @@ static void acc_save_cb(lv_event_t *e)
     if (pin_changed) u->pin_set = (int)(time(NULL) / 86400);  /* reset aging */
     u->role   = (int)lv_dropdown_get_selected(dd_accrole);
     u->active = lv_dropdown_get_selected(dd_accact) == 0 ? 1 : 0;
-    u->pin_expiry = acc_exp_vals[lv_dropdown_get_selected(dd_accexp)];
-    if (acc_sel == 0) { u->role = ROLE_SUPERADMIN; u->active = 1; }
+    u->pin_expiry = dd_val(dd_accexp, acc_exp_vals, NVALS(acc_exp_vals),
+                           u->pin_expiry);
+    if (acc_sel == 0) { u->role = ROLE_SUPERADMIN; u->active = 1;
+                        if (!u->name[0]) strcpy(u->name, "SUPER ADMIN"); }
     if (!u->name[0] || !u->pin[0]) u->active = 0;
 
     config_save();
@@ -1823,7 +1872,8 @@ static void cfr_save_cb(lv_event_t *e)
         event_log("CONFIG", "21 CFR mode turned %s", on ? "ON" : "OFF");
     g_cfg.cfr_enable = on;
     g_cfg.esign_enable = lv_dropdown_get_selected(dd_esign) == 0 ? 1 : 0;
-    g_cfg.pin_expiry_days = expiry_vals[lv_dropdown_get_selected(dd_expiry)];
+    g_cfg.pin_expiry_days = dd_val(dd_expiry, expiry_vals, NVALS(expiry_vals),
+                                   g_cfg.pin_expiry_days);
     config_save();
     event_log("CONFIG", "21 CFR settings saved (e-sign %s; PIN expiry %d days)",
               g_cfg.esign_enable ? "on" : "off", g_cfg.pin_expiry_days);
@@ -1845,6 +1895,8 @@ static void build_cfr_form(void)
         if (expiry_vals[i] == g_cfg.pin_expiry_days) esel = i;
     dd_expiry = form_dd(form_row("PIN expiry"),
                         "Off\n30 days\n60 days\n90 days", esel);
+    dd_keep(dd_expiry, expiry_vals, NVALS(expiry_vals), g_cfg.pin_expiry_days,
+            "%d days (current)");
 
     page_save_button(LV_SYMBOL_SAVE "  Save", cfr_save_cb);
 
@@ -1873,8 +1925,10 @@ static const int retention_vals[] = { 90, 365, 730, 1825, 3650, 0 };
 static void log_save_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    g_cfg.store_interval = interval_vals[lv_dropdown_get_selected(dd_interval)];
-    g_cfg.retention_days = retention_vals[lv_dropdown_get_selected(dd_retention)];
+    g_cfg.store_interval = dd_val(dd_interval, interval_vals, INTERVAL_N,
+                                  g_cfg.store_interval);
+    g_cfg.retention_days = dd_val(dd_retention, retention_vals,
+                                  NVALS(retention_vals), g_cfg.retention_days);
     config_save();
     event_log("CONFIG", "Store interval %d s; keep data %d days",
               g_cfg.store_interval, g_cfg.retention_days);
@@ -1892,6 +1946,8 @@ static void build_logging_form(void)
         "1 second\n2 seconds\n5 seconds\n10 seconds\n30 seconds\n"
         "1 minute\n5 minutes\n10 minutes\n15 minutes\n"
         "30 minutes\n1 hour", sel);
+    dd_keep(dd_interval, interval_vals, INTERVAL_N, g_cfg.store_interval,
+            "%d seconds (current)");
 
     int rsel = 3;   /* default highlight = 5 years */
     for (int i = 0; i < 6; i++)
@@ -1900,6 +1956,8 @@ static void build_logging_form(void)
     dd_retention = form_dd(form_row("Keep data"),
         "90 days\n1 year\n2 years\n5 years\n10 years\n"
         "Until disk full", rsel);
+    dd_keep(dd_retention, retention_vals, NVALS(retention_vals),
+            g_cfg.retention_days, "%d days (current)");
 
     page_save_button(LV_SYMBOL_SAVE "  Save", log_save_cb);
 }
